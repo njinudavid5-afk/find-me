@@ -1,0 +1,6 @@
+{
+  "name": "Meridian OSINT",
+  "description": "All-in-one open-source intelligence workbench and profiling platform integrating live reconnaissance, link analysis, and the OSINT Framework.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
