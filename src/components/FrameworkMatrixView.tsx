@@ -5,27 +5,58 @@ import {
   interpolateToolUrl,
   OSINT_FRAMEWORK_TOOLS,
 } from '../data/osintFramework';
-import type {FrameworkCheckStatus, TargetType} from '../types/osint';
-import {LabView} from './LabView';
+import type {
+  FrameworkCheckStatus,
+  HeaderTraceResponse,
+  InvestigationResult,
+  MyIpTelemetry,
+  TargetType,
+} from '../types/osint';
+import {type LabHelperTab, LabView} from './LabView';
 
 interface FrameworkMatrixViewProps {
   activeTarget: string;
   activeTargetType: TargetType;
+  resolvedIp?: string;
   checks: Record<string, {status: FrameworkCheckStatus; note?: string}>;
   onUpdateCheck: (toolId: string, status: FrameworkCheckStatus, note?: string) => void;
   onPivotIp: (ip: string) => void;
+  onPivotTarget?: (target: string, type?: TargetType) => void;
+  isDark?: boolean;
+  initialSection?: 'directory' | 'helpers';
+  initialHelperTab?: LabHelperTab;
+  onMyIpTelemetry?: (telemetry: MyIpTelemetry) => void;
+  onInvestigationCaptured?: (result: InvestigationResult) => void;
+  onHeaderTraceCaptured?: (trace: HeaderTraceResponse) => void;
+  authSession?: {
+    token: string;
+    transportKeyBase64: string;
+  } | null;
 }
 
 export const FrameworkMatrixView: React.FC<FrameworkMatrixViewProps> = ({
   activeTarget,
   activeTargetType,
+  resolvedIp,
   checks,
   onUpdateCheck,
   onPivotIp,
+  onPivotTarget,
+  isDark = false,
+  initialSection = 'directory',
+  initialHelperTab = 'ipcheck',
+  onMyIpTelemetry,
+  onInvestigationCaptured,
+  onHeaderTraceCaptured,
+  authSession,
 }) => {
-  const [section, setSection] = useState<'directory' | 'helpers'>('directory');
+  const [section, setSection] = useState<'directory' | 'helpers'>(initialSection);
   const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
+
+  React.useEffect(() => {
+    setSection(initialSection);
+  }, [initialSection, initialHelperTab]);
 
   const filteredTools = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -77,8 +108,14 @@ export const FrameworkMatrixView: React.FC<FrameworkMatrixViewProps> = ({
         <LabView
           activeTarget={activeTarget}
           activeTargetType={activeTargetType}
-          initialTab="dorks"
+          initialTab={initialHelperTab}
           onPivotIp={onPivotIp}
+          onPivotTarget={onPivotTarget}
+          isDark={isDark}
+          onMyIpTelemetry={onMyIpTelemetry}
+          onInvestigationCaptured={onInvestigationCaptured}
+          onHeaderTraceCaptured={onHeaderTraceCaptured}
+          authSession={authSession}
         />
       ) : (
         <div className="space-y-4">
@@ -135,7 +172,8 @@ export const FrameworkMatrixView: React.FC<FrameworkMatrixViewProps> = ({
                 const launchHref = interpolateToolUrl(
                   tool,
                   activeTarget || 'example.com',
-                  activeTargetType
+                  activeTargetType,
+                  resolvedIp
                 );
                 return (
                   <div

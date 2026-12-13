@@ -247,7 +247,61 @@ export const OSINT_FRAMEWORK_TOOLS: FrameworkTool[] = [
     subcategory: 'MAC Address',
     description: 'Identify hardware vendor from IEEE OUI MAC address prefixes.',
     urlTemplate: 'https://macvendors.com/',
-    supportedTypes: ['ip'],
+    supportedTypes: ['mac', 'ip'],
+  },
+  {
+    id: 'wigle-bssid',
+    name: 'WiGLE Wi-Fi BSSID Map',
+    category: 'IP & MAC Address',
+    subcategory: 'MAC Address',
+    description: 'Search publicly logged Wi-Fi access point BSSID / MAC locations worldwide.',
+    urlTemplate: 'https://wigle.net/search?netid={target}',
+    supportedTypes: ['mac'],
+  },
+  {
+    id: 'ipinfo-io',
+    name: 'IPinfo Geolocation & ASN',
+    category: 'IP & MAC Address',
+    subcategory: 'IP Geolocation',
+    description: 'Inspect public IP city, region, ISP, ASN, and privacy/VPN classification.',
+    urlTemplate: 'https://ipinfo.io/{ip}',
+    supportedTypes: ['ip', 'domain', 'email'],
+  },
+  {
+    id: 'iplocation-net',
+    name: 'IPLocation.net Multi-Database Locator',
+    category: 'IP & MAC Address',
+    subcategory: 'IP Geolocation',
+    description: 'Compare IP geolocation across MaxMind, IP2Location, DB-IP, and IPinfo side by side.',
+    urlTemplate: 'https://www.iplocation.net/ip-lookup?query={ip}',
+    supportedTypes: ['ip', 'domain', 'email'],
+  },
+  {
+    id: 'whatismyipaddress',
+    name: 'WhatIsMyIPAddress IP Locator',
+    category: 'IP & MAC Address',
+    subcategory: 'IP Geolocation',
+    description: 'Check ISP assignment, connection type, and approximate IP region.',
+    urlTemplate: 'https://whatismyipaddress.com/ip/{ip}',
+    supportedTypes: ['ip', 'domain', 'email'],
+  },
+  {
+    id: 'cisco-talos',
+    name: 'Cisco Talos IP & Domain Reputation',
+    category: 'IP & MAC Address',
+    subcategory: 'IP Reputation',
+    description: 'Inspect mail volume, blocklist status, network owner, and web reputation.',
+    urlTemplate: 'https://talosintelligence.com/reputation_center/lookup?search={ip}',
+    supportedTypes: ['ip', 'domain', 'email'],
+  },
+  {
+    id: 'mxtoolbox-arin',
+    name: 'MXToolbox ARIN & RIR IP Whois',
+    category: 'IP & MAC Address',
+    subcategory: 'Network Diagnostics',
+    description: 'Inspect authoritative ARIN/RIR registration, PTR, and mail server blacklists.',
+    urlTemplate: 'https://mxtoolbox.com/SuperTool.aspx?action=arin%3a{ip}',
+    supportedTypes: ['ip', 'domain', 'email'],
   },
 
   // Social Networks
@@ -399,10 +453,28 @@ export const OSINT_FRAMEWORK_TOOLS: FrameworkTool[] = [
     name: 'WiGLE Wireless Network Map',
     category: 'Geolocation Tools / Maps',
     subcategory: 'Wireless Geolocation',
-    description: 'Correlate SSIDs and BSSIDs to physical geographic coordinates.',
+    description: 'Correlate public SSIDs and BSSIDs to physical geographic coordinates.',
     urlTemplate: 'https://wigle.net/',
     supportedTypes: ['ip', 'domain'],
     registrationRequired: true,
+  },
+  {
+    id: 'google-maps-osint',
+    name: 'Google Maps & Street View Verification',
+    category: 'Geolocation Tools / Maps',
+    subcategory: 'Visual Geolocation',
+    description: 'Verify landmarks, street signs, and coordinates using Google Maps & Street View.',
+    urlTemplate: 'https://www.google.com/maps/search/?api=1&query={target}',
+    supportedTypes: ['ip', 'domain', 'username'],
+  },
+  {
+    id: 'jimpl-exif',
+    name: 'Jimpl Photo EXIF & GPS Viewer',
+    category: 'Geolocation Tools / Maps',
+    subcategory: 'Image Metadata',
+    description: 'Inspect unstripped photo camera models, timestamps, and GPS tags safely.',
+    urlTemplate: 'https://jimpl.com/',
+    supportedTypes: ['url', 'domain'],
   },
 
   // Search Engines
@@ -657,7 +729,8 @@ export const OSINT_FRAMEWORK_TOOLS: FrameworkTool[] = [
 export function interpolateToolUrl(
   tool: FrameworkTool,
   target: string,
-  detectedType: TargetType
+  detectedType: TargetType,
+  resolvedIp?: string
 ): string {
   const cleanTarget = target.trim();
   let domain = cleanTarget;
@@ -674,15 +747,22 @@ export function interpolateToolUrl(
     detectedType === 'email' && cleanTarget.includes('@')
       ? cleanTarget.split('@')[0]
       : cleanTarget.replace(/^@/, '');
+  const ipValue =
+    resolvedIp && resolvedIp.trim()
+      ? resolvedIp.trim()
+      : detectedType === 'ip'
+        ? cleanTarget
+        : domain;
 
   const encodedTarget = encodeURIComponent(cleanTarget);
   const encodedDomain = encodeURIComponent(domain);
   const encodedUsername = encodeURIComponent(username);
+  const encodedIp = encodeURIComponent(ipValue);
 
   return tool.urlTemplate
     .replaceAll('{target}', encodedTarget)
     .replaceAll('{domain}', encodedDomain)
-    .replaceAll('{ip}', encodedTarget)
+    .replaceAll('{ip}', encodedIp)
     .replaceAll('{email}', encodedTarget)
     .replaceAll('{username}', encodedUsername)
     .replaceAll('{hash}', encodedTarget);
@@ -692,6 +772,13 @@ export function detectTargetTypeClient(raw: string): TargetType {
   const trimmed = raw.trim();
   if (!trimmed) return 'domain';
   if (/^https?:\/\//i.test(trimmed)) return 'url';
+  if (
+    /^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$/.test(trimmed) ||
+    /^([0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}$/.test(trimmed) ||
+    /^[0-9A-Fa-f]{12}$/.test(trimmed)
+  ) {
+    return 'mac';
+  }
   if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(trimmed) || (trimmed.includes(':') && !trimmed.includes(' '))) {
     return 'ip';
   }
