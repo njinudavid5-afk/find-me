@@ -1,4 +1,4 @@
-import React, {useMemo, useState} from 'react';
+import React, {useEffect, useMemo, useState} from 'react';
 import {
   ArrowUpRight,
   Bookmark,
@@ -32,6 +32,7 @@ interface EntityGraphViewProps {
   onPivot: (target: string, type?: TargetType) => void;
   onPinObservable: (obs: Omit<PinnedObservable, 'id' | 'addedAt'>) => void;
   pinnedValues: Set<string>;
+  embedded?: boolean;
 }
 
 interface PositionedNode extends InvestigationEntity {
@@ -69,6 +70,7 @@ const TYPE_COLORS: Record<InvestigationEntity['type'], string> = {
   phone: '#8B5CF6',
   financial: '#10B981',
   mac: '#F59E0B',
+  threat_ioc: '#DC2626',
 };
 
 export const EntityGraphView: React.FC<EntityGraphViewProps> = ({
@@ -81,13 +83,14 @@ export const EntityGraphView: React.FC<EntityGraphViewProps> = ({
   onPivot,
   onPinObservable,
   pinnedValues,
+  embedded = false,
 }) => {
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({x: 0, y: 0});
   const [dragging, setDragging] = useState<{x: number; y: number} | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
-  const [fullSessionMode, setFullSessionMode] = useState(true);
+  const [fullSessionMode, setFullSessionMode] = useState(false);
 
   const [newFrom, setNewFrom] = useState('');
   const [newTo, setNewTo] = useState('');
@@ -96,13 +99,28 @@ export const EntityGraphView: React.FC<EntityGraphViewProps> = ({
   const [newUrl, setNewUrl] = useState('');
   const [showAddLink, setShowAddLink] = useState(false);
 
+  useEffect(() => {
+    setSelectedId(null);
+    setSelectedEdgeId(null);
+    setPan({x: 0, y: 0});
+    setZoom(1);
+  }, [result?.target, result?.timestamp]);
+
   const {nodes, edges} = useMemo(() => {
     const rawEntities: InvestigationEntity[] = result?.entities ?? [];
     const nodeMap = new Map<string, InvestigationEntity>();
-    rawEntities.forEach((e) => nodeMap.set(e.label, e));
+    const seenLabels = new Set<string>();
 
-    if (result?.target && !nodeMap.has(result.target)) {
-      nodeMap.set(result.target, {
+    const addUniqueNode = (ent: InvestigationEntity) => {
+      if (!ent.id || nodeMap.has(ent.id)) return;
+      nodeMap.set(ent.id, ent);
+      seenLabels.add(ent.label);
+    };
+
+    rawEntities.forEach((e) => addUniqueNode(e));
+
+    if (result?.target && !seenLabels.has(result.target)) {
+      addUniqueNode({
         id: `target:${result.target}`,
         label: result.target,
         type: 'target',
@@ -111,9 +129,28 @@ export const EntityGraphView: React.FC<EntityGraphViewProps> = ({
       });
     }
 
+    // Include linked corporate assets / holdings from Oracle directly in the target graph
+    for (const asset of result?.oracle?.businessAssets ?? []) {
+      const assetId = `asset:${asset.id || asset.name}`;
+      if (!seenLabels.has(asset.name)) {
+        addUniqueNode({
+          id: assetId,
+          label: asset.name,
+          type: asset.assetType === 'domain_asset' ? 'domain' : 'financial',
+          relation: asset.roleOrRelation,
+          pivotable: asset.assetType === 'domain_asset',
+          pivotType: asset.assetType === 'domain_asset' ? 'domain' : undefined,
+          metadata: asset.identifier || asset.jurisdiction,
+          evidenceSource: asset.source,
+          evidenceUrl: asset.evidenceUrl,
+          reliabilityTier: asset.reliabilityTier,
+        });
+      }
+    }
+
     const extraEdges: Array<{
-      fromLabel: string;
-      toLabel: string;
+      fromId: string;
+      toId: string;
       label: string;
       evidenceSource: string;
       evidenceSnippet?: string;
@@ -121,7 +158,8 @@ export const EntityGraphView: React.FC<EntityGraphViewProps> = ({
       confidence: 'high' | 'medium' | 'low';
     }> = [];
 
-    if (fullSessionMode) {
+    const allowFullSession = !embedded && fullSessionMode;
+    if (allowFullSession) {
       for (const hist of resultsHistory) {
         if (
           result &&
@@ -144,9 +182,10 @@ export const EntityGraphView: React.FC<EntityGraphViewProps> = ({
                     : hist.detectedType === 'username'
                       ? 'social'
                       : 'domain';
-        if (!nodeMap.has(hist.target)) {
-          nodeMap.set(hist.target, {
-            id: `hist:${hist.detectedType}:${hist.target}`,
+        const histRootId = `hist:${hist.detectedType}:${hist.target}`;
+        if (!seenLabels.has(hist.target)) {
+          addUniqueNode({
+            id: histRootId,
             label: hist.target,
             type: histNodeType,
             relation: `Investigated ${hist.detectedType.toUpperCase()}`,
@@ -158,25 +197,33 @@ export const EntityGraphView: React.FC<EntityGraphViewProps> = ({
         }
         for (const ent of hist.entities.slice(0, 6)) {
           if (ent.type === 'target') continue;
-          if (!nodeMap.has(ent.label)) {
-            nodeMap.set(ent.label, ent);
+          const namespacedId = `histent:${hist.detectedType}:${hist.target}:${ent.id}`;
+          if (!seenLabels.has(ent.label)) {
+            addUniqueNode({
+              ...ent,
+              id: namespacedId,
+            });
           }
-          extraEdges.push({
-            fromLabel: hist.target,
-            toLabel: ent.label,
-            label: ent.relation,
-            evidenceSource: ent.evidenceSource ?? `${hist.detectedType.toUpperCase()} Investigation`,
-            evidenceSnippet: ent.metadata,
-            reliabilityTier: ent.reliabilityTier ?? 'B2',
-            confidence: 'medium',
-          });
+          const resolvedTo = Array.from(nodeMap.values()).find((n) => n.label === ent.label);
+          if (resolvedTo) {
+            extraEdges.push({
+              fromId: histRootId,
+              toId: resolvedTo.id,
+              label: ent.relation,
+              evidenceSource: ent.evidenceSource ?? `${hist.detectedType.toUpperCase()} Investigation`,
+              evidenceSnippet: ent.metadata,
+              reliabilityTier: ent.reliabilityTier ?? 'B2',
+              confidence: 'medium',
+            });
+          }
         }
       }
 
       for (const f of uploadedFiles.slice(0, 6)) {
-        if (!nodeMap.has(f.fileName)) {
-          nodeMap.set(f.fileName, {
-            id: `file:${f.fileName}`,
+        const fileNodeId = `file:${f.fileName}`;
+        if (!seenLabels.has(f.fileName)) {
+          addUniqueNode({
+            id: fileNodeId,
             label: f.fileName,
             type: 'cert',
             relation: 'Uploaded Evidence',
@@ -198,9 +245,10 @@ export const EntityGraphView: React.FC<EntityGraphViewProps> = ({
                     : t.type === 'username'
                       ? 'social'
                       : 'domain';
-          if (!nodeMap.has(t.value)) {
-            nodeMap.set(t.value, {
-              id: `clue:${t.type}:${t.value}`,
+          const clueId = `clue:${t.type}:${t.value}`;
+          if (!seenLabels.has(t.value)) {
+            addUniqueNode({
+              id: clueId,
               label: t.value,
               type: tType,
               relation: `Extracted (${f.fileName})`,
@@ -210,20 +258,23 @@ export const EntityGraphView: React.FC<EntityGraphViewProps> = ({
               reliabilityTier: t.confidence === 'high' ? 'A1' : 'B2',
             });
           }
-          extraEdges.push({
-            fromLabel: f.fileName,
-            toLabel: t.value,
-            label: t.reason,
-            evidenceSource: `Uploaded File (${f.fileName})`,
-            evidenceSnippet: t.reason,
-            reliabilityTier: t.confidence === 'high' ? 'A1' : 'B2',
-            confidence: t.confidence,
-          });
+          const resolvedTo = Array.from(nodeMap.values()).find((n) => n.label === t.value);
+          if (resolvedTo) {
+            extraEdges.push({
+              fromId: fileNodeId,
+              toId: resolvedTo.id,
+              label: t.reason,
+              evidenceSource: `Uploaded File (${f.fileName})`,
+              evidenceSnippet: t.reason,
+              reliabilityTier: t.confidence === 'high' ? 'A1' : 'B2',
+              confidence: t.confidence,
+            });
+          }
         }
       }
 
-      if (myIpTelemetry && !nodeMap.has(myIpTelemetry.ip)) {
-        nodeMap.set(myIpTelemetry.ip, {
+      if (myIpTelemetry && !seenLabels.has(myIpTelemetry.ip)) {
+        addUniqueNode({
           id: `myip:${myIpTelemetry.ip}`,
           label: myIpTelemetry.ip,
           type: 'ip',
@@ -238,8 +289,8 @@ export const EntityGraphView: React.FC<EntityGraphViewProps> = ({
     }
 
     for (const link of customLinks) {
-      if (!nodeMap.has(link.sourceLabel)) {
-        nodeMap.set(link.sourceLabel, {
+      if (!seenLabels.has(link.sourceLabel)) {
+        addUniqueNode({
           id: `custom:${link.sourceLabel}`,
           label: link.sourceLabel,
           type: 'domain',
@@ -250,8 +301,8 @@ export const EntityGraphView: React.FC<EntityGraphViewProps> = ({
           reliabilityTier: link.reliabilityTier ?? 'C3',
         });
       }
-      if (!nodeMap.has(link.targetLabel)) {
-        nodeMap.set(link.targetLabel, {
+      if (!seenLabels.has(link.targetLabel)) {
+        addUniqueNode({
           id: `custom:${link.targetLabel}`,
           label: link.targetLabel,
           type: 'social',
@@ -307,8 +358,9 @@ export const EntityGraphView: React.FC<EntityGraphViewProps> = ({
     }
 
     const edgeList: PositionedEdge[] = [];
+    const byId = new Map(positioned.map((n) => [n.id, n]));
     const byLabel = new Map(positioned.map((n) => [n.label, n]));
-    const centerNode = center ? byLabel.get(center.label) : undefined;
+    const centerNode = center ? byId.get(center.id) : undefined;
 
     if (centerNode) {
       let edgeIdx = 0;
@@ -317,6 +369,7 @@ export const EntityGraphView: React.FC<EntityGraphViewProps> = ({
           n.id !== centerNode.id &&
           !n.id.startsWith('custom:') &&
           !n.id.startsWith('hist:') &&
+          !n.id.startsWith('histent:') &&
           !n.id.startsWith('clue:') &&
           !n.id.startsWith('file:')
         ) {
@@ -344,8 +397,8 @@ export const EntityGraphView: React.FC<EntityGraphViewProps> = ({
     }
 
     for (const [idx, ex] of extraEdges.entries()) {
-      const from = byLabel.get(ex.fromLabel);
-      const to = byLabel.get(ex.toLabel);
+      const from = byId.get(ex.fromId);
+      const to = byId.get(ex.toId);
       if (from && to && from.id !== to.id) {
         edgeList.push({
           id: `extra-${idx}-${from.id}-${to.id}`,
@@ -378,7 +431,7 @@ export const EntityGraphView: React.FC<EntityGraphViewProps> = ({
     }
 
     return {nodes: positioned, edges: edgeList};
-  }, [result, resultsHistory, uploadedFiles, myIpTelemetry, fullSessionMode, customLinks]);
+  }, [result, resultsHistory, uploadedFiles, myIpTelemetry, fullSessionMode, customLinks, embedded]);
 
   const selectedNode = useMemo(
     () => nodes.find((n) => n.id === selectedId) ?? nodes[0] ?? null,
@@ -395,7 +448,7 @@ export const EntityGraphView: React.FC<EntityGraphViewProps> = ({
     return edges.filter((e) => e.from.id === selectedNode.id || e.to.id === selectedNode.id);
   }, [edges, selectedNode]);
 
-  if (!result && resultsHistory.length === 0 && uploadedFiles.length === 0) {
+  if (!result && (embedded || (resultsHistory.length === 0 && uploadedFiles.length === 0))) {
     return (
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-10 text-center">
         <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
@@ -415,13 +468,13 @@ export const EntityGraphView: React.FC<EntityGraphViewProps> = ({
         <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Nexus Explainable Graph —{' '}
-              {fullSessionMode && (resultsHistory.length > 1 || uploadedFiles.length > 0)
+              Nexus Entity &amp; Asset Graph —{' '}
+              {!embedded && fullSessionMode && (resultsHistory.length > 1 || uploadedFiles.length > 0)
                 ? `${nodes.length} Entities · ${edges.length} Evidence-Backed Links`
-                : `${result?.target ?? 'Session'} (${edges.length} Evidence Links)`}
+                : `${result?.target ?? 'Target'} (${nodes.length} Nodes · ${edges.length} Evidence Links)`}
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Click any node or connecting line to inspect its evidence source, snippet, and reliability tier.
+              Strictly scoped to {result?.target ?? 'active target'}. Click any node or link to inspect source provenance and reliability tier.
             </p>
           </div>
           <div className="flex items-center gap-1.5">
@@ -436,7 +489,7 @@ export const EntityGraphView: React.FC<EntityGraphViewProps> = ({
               <Plus className="w-3.5 h-3.5" />
               <span>Add Evidence Link</span>
             </button>
-            {(resultsHistory.length > 1 || uploadedFiles.length > 0) && (
+            {!embedded && (resultsHistory.length > 1 || uploadedFiles.length > 0) && (
               <button
                 type="button"
                 onClick={() => setFullSessionMode((m) => !m)}
@@ -446,7 +499,7 @@ export const EntityGraphView: React.FC<EntityGraphViewProps> = ({
                     : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
                 }`}
               >
-                {fullSessionMode ? 'Full Case Graph' : 'Active Target Only'}
+                {fullSessionMode ? 'Full Session Graph' : 'Active Target Only'}
               </button>
             )}
             <button

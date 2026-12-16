@@ -32,7 +32,7 @@ import {
   parseRawEmailHeaders,
   refangIoc,
 } from '../utils/forensics';
-import {OsintGoogleMap, type OsintMapMarker} from './OsintGoogleMap';
+import {OpenSourceMap, type OpenSourceMapMarker} from './OpenSourceMap';
 
 export type LabHelperTab = 'ipcheck' | 'headers' | 'exif' | 'dorks' | 'crypto';
 
@@ -282,9 +282,9 @@ export const LabView: React.FC<LabViewProps> = ({
   const parsedJwt = useMemo(() => decodeJwt(jwtInput), [jwtInput]);
   const parsedHeaders = useMemo(() => parseRawEmailHeaders(rawHeaders), [rawHeaders]);
 
-  const ipScanMapMarkers = useMemo<OsintMapMarker[]>(() => {
+  const ipScanMapMarkers = useMemo<OpenSourceMapMarker[]>(() => {
     if (!ipScanResult) return [];
-    const markers: OsintMapMarker[] = [];
+    const markers: OpenSourceMapMarker[] = [];
     const seen = new Set<string>();
 
     if (ipScanResult.emailIntel?.mxIps) {
@@ -324,7 +324,7 @@ export const LabView: React.FC<LabViewProps> = ({
     return markers;
   }, [ipScanResult]);
 
-  const headerMapMarkers = useMemo<OsintMapMarker[]>(() => {
+  const headerMapMarkers = useMemo<OpenSourceMapMarker[]>(() => {
     if (!headerTraceResult) return [];
     return headerTraceResult.hops
       .filter((h) => typeof h.geoIp?.latitude === 'number' && typeof h.geoIp?.longitude === 'number')
@@ -716,7 +716,7 @@ export const LabView: React.FC<LabViewProps> = ({
                 )}
 
                 {ipScanMapMarkers.length > 0 && (
-                  <OsintGoogleMap
+                  <OpenSourceMap
                     isDark={isDark}
                     zoom={ipScanMapMarkers.length > 1 ? 4 : 9}
                     caption={
@@ -873,10 +873,10 @@ export const LabView: React.FC<LabViewProps> = ({
           </div>
 
           {headerMapMarkers.length > 0 && (
-            <OsintGoogleMap
+            <OpenSourceMap
               isDark={isDark}
               zoom={headerMapMarkers.length > 1 ? 3 : 8}
-              caption={`Email Header Relay Route on Google Maps (${headerMapMarkers.length} Hop IP${headerMapMarkers.length === 1 ? '' : 's'})`}
+              caption={`Email Header Relay Route on Open-Source Map (${headerMapMarkers.length} Hop IP${headerMapMarkers.length === 1 ? '' : 's'})`}
               markers={headerMapMarkers}
             />
           )}
@@ -963,7 +963,7 @@ export const LabView: React.FC<LabViewProps> = ({
               </div>
 
               {imageForensics.gps && (
-                <OsintGoogleMap
+                <OpenSourceMap
                   isDark={isDark}
                   zoom={14}
                   caption={`Photo EXIF GPS Metadata · ${imageForensics.fileName}`}

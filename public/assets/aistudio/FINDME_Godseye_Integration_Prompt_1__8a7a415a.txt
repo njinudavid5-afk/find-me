@@ -1,0 +1,163 @@
+FINDME — GODSEYE NATIVE CODEBASE INTEGRATION Production Integration
+Specification
+
+Repository: https://github.com/VrushankPatel/godseye.git
+
+PURPOSE Integrate Godseye’s actual geospatial visualization source code
+into FINDME and connect it to FINDME’s authenticated, consent-based
+location-sharing backend.
+
+1.  PROJECT OBJECTIVE
+
+Integrate the complete Godseye geospatial visualization engine directly
+into FINDME’s existing application codebase. This must be a genuine
+source-code integration—not an iframe, external website, screenshot,
+mockup, or separately hosted dashboard. Godseye should become FINDME’s
+native geographical visualization layer.
+
+2.  SOURCE-CODE INSPECTION AND INTEGRATION
+
+Clone and inspect: https://github.com/VrushankPatel/godseye.git
+
+Inspect package.json, src/, server/, public/, scripts/, docs/, map
+initialization, data providers, state management, and environment
+configuration.
+
+Identify FINDME’s existing framework, routing, authentication, backend,
+and design system before changing files. Resolve dependency and
+architecture conflicts deliberately; do not blindly copy files. Preserve
+existing FINDME functionality and comply with the repository’s licence
+and attribution requirements.
+
+3.  NATIVE MAP INTEGRATION
+
+Integrate Godseye’s actual CesiumJS map into FINDME’s authenticated
+application shell.
+
+Requirements: - Interactive 3D globe and supported satellite imagery
+basemap. - Terrain and geographic coordinate rendering where
+configured. - Zoom, pan, navigation, search, and map recentering. -
+Location markers, overlays, and layer controls. - Responsive mobile and
+desktop layouts. - Preserve original map functionality while adapting
+controls to FINDME’s design system.
+
+4.  EXISTING GODSEYE DATA LAYERS
+
+Preserve supported existing layers, such as: - Satellite orbital
+tracking using available orbital data. - Civilian aircraft telemetry
+where a configured provider supplies it. - Maritime telemetry where
+available. - Weather, earthquakes, and natural-hazard information. -
+Public geographical infrastructure and available public CCTV/webcam
+feeds for general situational awareness. - Traffic information only
+where a supported provider exists.
+
+Show each source’s availability, timestamp, attribution, and
+limitations. Never fabricate data or imply access to unavailable
+sources. Satellite orbital positions and imagery must not be represented
+as a capability to identify or follow an arbitrary person. Camera feeds
+must not be used to identify, track, or follow people without their
+consent.
+
+5.  FINDME LOCATION-SERVICE ADAPTER
+
+Create an adapter between FINDME’s authenticated location-sharing
+backend and the Godseye map. Accept location data only from an
+explicitly authorised sharing session.
+
+Support: - Verified user ID and display name. - Latitude and longitude
+from the device’s location service. - Reported GPS accuracy and capture
+timestamp. - Sharing-session ID, consent status, and expiration. - Live
+marker updates and accuracy circles. - Last-updated time and live,
+stale, offline, or expired status. - Removal of live status when sharing
+is revoked or expires.
+
+6.  REAL-TIME DATA FLOW
+
+7.  The location owner explicitly starts sharing and grants device
+    location permission.
+
+8.  FINDME captures genuine device coordinates while permission and
+    sharing remain active.
+
+9.  The backend authenticates the user and validates the sharing session
+    and recipient permissions.
+
+10. The backend publishes authorised updates using an appropriate
+    transport, such as WebSockets or Firebase Realtime Database.
+
+11. The FINDME client receives validated updates and passes them through
+    the Godseye adapter.
+
+12. Godseye renders and updates the corresponding map marker.
+
+13. Revocation, expiration, permission loss, or stale data must update
+    the map status promptly.
+
+14. MAP INTERFACE
+
+Provide: - Primary interactive 3D map. - Location-sharing panel and
+session status. - Connected geographical data sources. - Layer
+visibility controls. - Coordinate and accuracy inspector. - Data
+freshness indicators. - Map search, recentering, and settings.
+
+8.  THIRD-PARTY INTEGRATIONS
+
+Preserve existing Godseye provider integrations where compatible. Verify
+API availability, terms, and permissions before implementing each
+provider. Use environment variables and server-side secret storage for
+private credentials. Provide clear missing-key, rate-limit, offline, and
+unavailable-feed states.
+
+Do not claim that Instagram, WhatsApp, or another platform exposes
+private live-location sessions unless an official, authorised
+integration actually supports it. Do not extract private application
+databases, intercept communications, bypass permissions, or access
+private camera networks.
+
+9.  SECURITY AND PRIVACY
+
+-   Require explicit consent from the person sharing their location.
+-   Authenticate both the location owner and each authorised recipient.
+-   Enforce recipient-based access control on the server, not only in
+    the frontend.
+-   Use encrypted transport and protect credentials and private
+    coordinates.
+-   Implement session expiration, immediate revocation, rate limiting,
+    validation, and audit logs.
+-   Do not expose private location data through public URLs or
+    unauthenticated endpoints.
+-   Do not use IP geolocation as a substitute for GPS.
+
+10. PERFORMANCE
+
+Optimise for Android devices and desktop browsers. Handle low-bandwidth
+connections and interrupted sessions. Avoid loading unnecessary map
+layers simultaneously. Use efficient rendering, refresh intervals, and
+memory management. Ensure the map remains usable on devices with limited
+GPU resources.
+
+11. ACCEPTANCE TESTS
+
+Confirm that: - Godseye renders natively inside FINDME without an
+iframe. - The 3D globe and configured existing data layers function. -
+FINDME authentication and existing features remain intact. - An
+authorised user can explicitly share their device GPS location. - The
+backend receives genuine, validated coordinates. - The map displays the
+authorised location with accuracy and timestamp. - New updates move the
+marker correctly. - Revoking permission or sharing stops updates and
+removes live status. - Expired or stale sessions are not shown as
+live. - Unauthorised users cannot retrieve the location. - Mobile and
+desktop layouts work. - Unavailable providers are clearly identified
+rather than simulated.
+
+12. FINAL IMPLEMENTATION INSTRUCTION
+
+First inspect both codebases and report the actual architecture,
+dependencies, conflicts, required API keys, and integration plan. Then
+implement the integration in the existing FINDME project, preserving
+working functionality.
+
+Do not stop at a plan, mockup, or placeholder. Run the application and
+execute the acceptance tests. Report completed features, incomplete
+features, provider limitations, configuration steps, and test results
+honestly.

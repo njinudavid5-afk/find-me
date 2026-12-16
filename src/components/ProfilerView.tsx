@@ -6,6 +6,7 @@ import {
   ArrowUpRight,
   Bookmark,
   Building2,
+  Camera,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -22,31 +23,43 @@ import {
   Hash,
   Lightbulb,
   Mail,
-  MailSearch,
   MapPin,
   MessageSquare,
   Phone,
+  Satellite,
   Scale,
   Search,
+  Share2,
   Shield,
+  ShieldAlert,
+  ShieldCheck,
   Sparkles,
   UserCheck,
+  Video,
   XCircle,
 } from 'lucide-react';
-import {interpolateToolUrl, OSINT_FRAMEWORK_TOOLS} from '../data/osintFramework';
 import type {
+  CustomGraphLink,
+  GeoOverwatchReport,
   HeaderTraceResponse,
   InvestigationResult,
   MyIpTelemetry,
   PinnedObservable,
+  PlatformPresence,
   ProfilerCategory,
   TargetType,
 } from '../types/osint';
 import type {UploadedFileForExport} from '../utils/forensics';
+import {ActivityWatchCard} from './ActivityWatchCard';
+import {EntityGraphView} from './EntityGraphView';
 import type {LabHelperTab} from './LabView';
-import {OsintGoogleMap, type OsintMapMarker} from './OsintGoogleMap';
+import {OpenSourceMap, type OpenSourceMapMarker} from './OpenSourceMap';
 
 interface ProfilerViewProps {
+  authSession?: {
+    token: string;
+    transportKeyBase64: string;
+  } | null;
   result: InvestigationResult | null;
   loading: boolean;
   error: string | null;
@@ -56,6 +69,7 @@ interface ProfilerViewProps {
   pinnedValues: Set<string>;
   onOpenToolsTab: () => void;
   onOpenHelperTab?: (tab: LabHelperTab) => void;
+  onOpenThreatFeeds?: () => void;
   isDark?: boolean;
   uploadedFiles?: UploadedFileForExport[];
   resultsHistory?: InvestigationResult[];
@@ -65,34 +79,43 @@ interface ProfilerViewProps {
   onCheckMyIp?: () => void;
   onDownloadHtmlReport?: () => void;
   onDownloadMarkdownReport?: () => void;
+  customLinks?: CustomGraphLink[];
+  onAddCustomLink?: (link: Omit<CustomGraphLink, 'id'>) => void;
+  liveOverwatch?: GeoOverwatchReport | null;
+  onOpenOverwatch?: () => void;
 }
 
 export const ProfilerView: React.FC<ProfilerViewProps> = ({
+  authSession = null,
   result,
   loading,
   error,
-  activeCategory,
   onPivot,
   onPinObservable,
   pinnedValues,
-  onOpenToolsTab,
   onOpenHelperTab,
+  onOpenThreatFeeds,
   isDark = false,
   uploadedFiles = [],
   resultsHistory = [],
-  headerTraces = [],
   myIpTelemetry,
   loadingMyIp = false,
-  onCheckMyIp,
   onDownloadHtmlReport,
   onDownloadMarkdownReport,
+  customLinks = [],
+  onAddCustomLink,
+  liveOverwatch,
+  onOpenOverwatch,
 }) => {
+  const [dossierLens, setDossierLens] = useState<'all' | 'executive' | 'threat' | 'accounts' | 'network'>('all');
   const [accountFilter, setAccountFilter] = useState<'all' | 'Social' | 'Gaming' | 'Developer'>('all');
-  const [statusFilter, setStatusFilter] = useState<'found' | 'check_link' | 'all'>('found');
+  const [showUnmatchedAccounts, setShowUnmatchedAccounts] = useState(false);
+  const [showUncorrelatedAccounts, setShowUncorrelatedAccounts] = useState(false);
+  const [profileSearchQuery, setProfileSearchQuery] = useState('');
+  const [failedAvatars, setFailedAvatars] = useState<Record<string, boolean>>({});
   const [showDnsDetails, setShowDnsDetails] = useState(false);
   const [showSubdomains, setShowSubdomains] = useState(false);
   const [showSecurityHeaders, setShowSecurityHeaders] = useState(false);
-  const [showExternalLinks, setShowExternalLinks] = useState(false);
   const [subdomainFilter, setSubdomainFilter] = useState('');
   const [copiedTxCode, setCopiedTxCode] = useState(false);
   const [showRawTxMemo, setShowRawTxMemo] = useState(false);
@@ -105,73 +128,86 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
     return result.subdomains.filter((s) => s.hostname.toLowerCase().includes(q));
   }, [result?.subdomains, subdomainFilter]);
 
-  const matchingExternalTools = useMemo(() => {
-    if (!result) return [];
-    const categoryMap: Record<ProfilerCategory, string[]> = {
-      overview: [],
-      username: ['Username', 'People Search Engines', 'Social Networks'],
-      domain_ip: ['Domain Name', 'IP & MAC Address', 'Archives'],
-      social: ['Social Networks', 'Username', 'People Search Engines'],
-      email: ['Email Address'],
-      threat_meta: ['Threat Intelligence', 'Malicious File Analysis', 'Metadata & Encoding'],
-      financial: ['Business Records', 'Threat Intelligence', 'People Search Engines'],
-    };
-    const allowedCats = categoryMap[activeCategory];
-    return OSINT_FRAMEWORK_TOOLS.filter((tool) => {
-      const typeMatch = tool.supportedTypes.includes(result.detectedType);
-      if (allowedCats.length === 0) return typeMatch;
-      return allowedCats.includes(tool.category);
-    }).slice(0, 9);
-  }, [result, activeCategory]);
-
   const filteredAccounts = useMemo(() => {
     const list = result?.usernameChecks ?? [];
-    return list.filter((item) => {
-      if (statusFilter === 'found' && item.status !== 'found') return false;
-      if (statusFilter === 'check_link' && item.status !== 'check_link') return false;
-      if (accountFilter === 'all') return true;
-      if (accountFilter === 'Gaming') return item.category === 'Gaming';
-      if (accountFilter === 'Developer') {
-        return item.category === 'Developer' || item.category === 'Tech' || item.category === 'Security';
+    const q = profileSearchQuery.trim().toLowerCase();
+    const prefSite = result?.activeHints?.preferredSite?.toLowerCase() ?? '';
+    const hasZeroVerified = !list.some(
+      (u) => u.status === 'found' && (showUncorrelatedAccounts || u.matchConfidence !== 'uncorrelated')
+    );
+
+    const matching = list.filter((item) => {
+      const isPreferredMatch =
+        Boolean(prefSite) &&
+        (item.platform.toLowerCase().includes(prefSite) || item.url.toLowerCase().includes(prefSite));
+      const isAutoVisibleGated =
+        item.status === 'rate_limited' && (isPreferredMatch || hasZeroVerified);
+
+      if (!showUnmatchedAccounts && item.status !== 'found' && !isAutoVisibleGated) return false;
+      if (!showUncorrelatedAccounts && item.status === 'found' && item.matchConfidence === 'uncorrelated') {
+        return false;
       }
-      return item.category !== 'Gaming' && item.category !== 'Developer' && item.category !== 'Tech' && item.category !== 'Security';
+      if (accountFilter === 'Gaming' && item.category !== 'Gaming') return false;
+      if (
+        accountFilter === 'Developer' &&
+        item.category !== 'Developer' &&
+        item.category !== 'Tech' &&
+        item.category !== 'Security'
+      ) {
+        return false;
+      }
+      if (
+        accountFilter === 'Social' &&
+        (item.category === 'Gaming' || item.category === 'Developer' || item.category === 'Tech' || item.category === 'Security')
+      ) {
+        return false;
+      }
+      if (q) {
+        const haystack = [
+          item.platform,
+          item.handle,
+          item.displayName,
+          item.bio,
+          item.summary,
+          ...(item.highlights ?? []),
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
+      return true;
     });
-  }, [result?.usernameChecks, accountFilter, statusFilter]);
 
-  const openWebHunts = useMemo(() => {
-    if (!result) return [];
-    const q = result.target.replace(/^@+/, '').trim();
-    const enc = encodeURIComponent(`"${q}"`);
-    const plain = encodeURIComponent(q);
-    return [
-      {
-        label: 'Google Reviews & Reputation',
-        url: `https://www.google.com/search?q=${enc}+reviews+OR+scam+OR+rating`,
-      },
-      {
-        label: 'Trustpilot Reviews',
-        url: `https://www.trustpilot.com/search?query=${plain}`,
-      },
-      {
-        label: 'Reddit & Forums',
-        url: `https://www.google.com/search?q=${enc}+(site:reddit.com+OR+site:quora.com+OR+site:discord.com)`,
-      },
-      {
-        label: 'Instagram, TikTok & X',
-        url: `https://www.google.com/search?q=${enc}+(site:instagram.com+OR+site:tiktok.com+OR+site:x.com+OR+site:facebook.com)`,
-      },
-      {
-        label: 'Gaming & Leaderboards',
-        url: `https://www.google.com/search?q=${enc}+(site:twitch.tv+OR+site:steamcommunity.com+OR+site:tracker.gg+OR+site:op.gg)`,
-      },
-      {
-        label: 'News & Articles',
-        url: `https://www.google.com/search?q=${enc}&tbm=nws`,
-      },
-    ];
-  }, [result]);
+    const rank = (c: PlatformPresence): number => {
+      const prefBoost =
+        prefSite && (c.platform.toLowerCase().includes(prefSite) || c.url.toLowerCase().includes(prefSite))
+          ? -10
+          : 0;
+      const base =
+        c.status === 'found'
+          ? c.matchConfidence === 'corroborated'
+            ? 0
+            : c.matchConfidence === 'uncorrelated'
+              ? 2
+              : 1
+          : c.status === 'rate_limited'
+            ? 3
+            : 4;
+      return prefBoost + base;
+    };
 
-  // Aggregate visual portraits & photo evidence collectively across active search, history, and uploads
+    return [...matching].sort((a, b) => rank(a) - rank(b));
+  }, [
+    result?.usernameChecks,
+    result?.activeHints?.preferredSite,
+    accountFilter,
+    showUnmatchedAccounts,
+    showUncorrelatedAccounts,
+    profileSearchQuery,
+  ]);
+
+  // Strict single-target portrait aggregation (never pull portraits from unrelated uploads)
   const collectedPortraits = useMemo(() => {
     const list: Array<{url: string; label: string; source: string}> = [];
     const seen = new Set<string>();
@@ -181,45 +217,20 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
         list.push(p);
       }
     }
-    for (const f of uploadedFiles) {
-      if (f.previewUrl && !seen.has(f.previewUrl)) {
-        seen.add(f.previewUrl);
-        list.push({url: f.previewUrl, label: f.fileName, source: 'Uploaded Evidence'});
-      }
-      for (const face of f.faceRecognition?.faces ?? []) {
-        for (const m of face.pulledResults ?? []) {
-          if (m.thumbnailUrl && !seen.has(m.thumbnailUrl)) {
-            seen.add(m.thumbnailUrl);
-            list.push({url: m.thumbnailUrl, label: m.title, source: m.source});
-          }
-        }
-      }
-    }
     return list.slice(0, 8);
-  }, [result?.subjectPortraits, uploadedFiles]);
+  }, [result?.subjectPortraits]);
 
+  // Strict single-target IP aggregation (never mix previous targets, headers, uploads, or analyst IP)
   const collectiveIps = useMemo(() => {
+    if (!result) return [];
     const ips = new Set<string>();
-    const addResultIps = (res?: InvestigationResult | null) => {
-      if (!res) return;
-      if (res.geoIp?.ip) ips.add(res.geoIp.ip);
-      for (const mx of res.emailIntel?.mxIps ?? []) ips.add(mx.ip);
-      for (const ipm of res.macIntel?.linkedPublicIps ?? []) ips.add(ipm.ip);
-    };
-    addResultIps(result);
-    for (const r of resultsHistory) addResultIps(r);
-    for (const trace of headerTraces) {
-      for (const hop of trace.hops) ips.add(hop.ip);
-    }
-    for (const f of uploadedFiles) {
-      for (const t of f.targets) {
-        if (t.type === 'ip') ips.add(t.value);
-      }
-    }
-    if (myIpTelemetry?.ip) ips.add(myIpTelemetry.ip);
+    if (result.geoIp?.ip) ips.add(result.geoIp.ip);
+    for (const mx of result.emailIntel?.mxIps ?? []) ips.add(mx.ip);
+    for (const ipm of result.macIntel?.linkedPublicIps ?? []) ips.add(ipm.ip);
     return Array.from(ips);
-  }, [result, resultsHistory, headerTraces, uploadedFiles, myIpTelemetry?.ip]);
+  }, [result]);
 
+  // Strict single-target verified identifiers (zero cross-target contamination)
   const masterIdentifiers = useMemo(() => {
     const names = new Set<string>();
     const emails = new Set<string>();
@@ -227,64 +238,35 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
     const macs = new Set<string>();
     const locations = new Set<string>();
 
-    const allResMap = new Map<string, InvestigationResult>();
-    for (const r of resultsHistory) {
-      allResMap.set(`${r.detectedType}:${r.target.toLowerCase()}`, r);
-    }
     if (result) {
-      allResMap.set(`${result.detectedType}:${result.target.toLowerCase()}`, result);
-    }
-
-    for (const r of allResMap.values()) {
-      if (r.detectedType === 'email') emails.add(r.target);
-      if (r.detectedType === 'phone') phones.add(r.target);
-      if (r.detectedType === 'mac') macs.add(r.macIntel?.macNormalized || r.target);
-      if (r.macIntel?.macNormalized) macs.add(r.macIntel.macNormalized);
-      if (r.emailIntel?.email) emails.add(r.emailIntel.email);
-      if (r.emailIntel?.gravatarDisplayName) names.add(r.emailIntel.gravatarDisplayName);
-      if (r.transactionIntel?.senderName) names.add(r.transactionIntel.senderName);
-      if (r.transactionIntel?.recipientName) names.add(r.transactionIntel.recipientName);
-      if (r.transactionIntel?.senderPhone) phones.add(r.transactionIntel.senderPhone);
-      if (r.geoIp) {
-        const place = [r.geoIp.city, r.geoIp.region, r.geoIp.country].filter(Boolean).join(', ');
+      if (result.executiveProfile?.fullName && result.executiveProfile.fullName.toLowerCase() !== result.target.toLowerCase()) {
+        names.add(result.executiveProfile.fullName);
+      }
+      if (result.detectedType === 'email') emails.add(result.target);
+      if (result.detectedType === 'phone') phones.add(result.target);
+      if (result.detectedType === 'mac') macs.add(result.macIntel?.macNormalized || result.target);
+      if (result.macIntel?.macNormalized) macs.add(result.macIntel.macNormalized);
+      if (result.emailIntel?.email) emails.add(result.emailIntel.email);
+      if (result.emailIntel?.gravatarDisplayName) names.add(result.emailIntel.gravatarDisplayName);
+      if (result.transactionIntel?.senderName) names.add(result.transactionIntel.senderName);
+      if (result.transactionIntel?.recipientName) names.add(result.transactionIntel.recipientName);
+      if (result.transactionIntel?.senderPhone) phones.add(result.transactionIntel.senderPhone);
+      if (result.geoIp && (result.detectedType === 'ip' || result.detectedType === 'domain' || result.detectedType === 'url' || result.detectedType === 'email' || result.detectedType === 'mac')) {
+        const place = [result.geoIp.city, result.geoIp.region, result.geoIp.country].filter(Boolean).join(', ');
         if (place) locations.add(place);
       }
-      for (const bssidLoc of r.macIntel?.bssidLocations ?? []) {
+      for (const bssidLoc of result.macIntel?.bssidLocations ?? []) {
         const place = bssidLoc.address || [bssidLoc.city, bssidLoc.country].filter(Boolean).join(', ');
         if (place) locations.add(place);
       }
-      for (const p of r.usernameChecks ?? []) {
+      for (const p of result.usernameChecks ?? []) {
         if (p.status !== 'found') continue;
         const meta = p.metadata ?? {};
         if (typeof meta.Name === 'string' && meta.Name.trim()) names.add(meta.Name.trim());
         if (typeof meta.Location === 'string' && meta.Location.trim()) locations.add(meta.Location.trim());
       }
-      for (const loc of r.profileLocations ?? []) {
+      for (const loc of result.profileLocations ?? []) {
         locations.add(loc.locationText);
-      }
-    }
-
-    for (const f of uploadedFiles) {
-      for (const t of f.targets) {
-        if (t.type === 'email') emails.add(t.value);
-        if (t.type === 'phone') phones.add(t.value);
-        if (t.type === 'mac') macs.add(t.value);
-      }
-      for (const loc of f.locationClues ?? []) {
-        locations.add(loc.label);
-      }
-    }
-
-    for (const trace of headerTraces) {
-      if (trace.from) {
-        const emailMatch = trace.from.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i);
-        if (emailMatch) emails.add(emailMatch[0]);
-      }
-      for (const hop of trace.hops) {
-        const place = hop.geoIp
-          ? [hop.geoIp.city, hop.geoIp.region, hop.geoIp.country].filter(Boolean).join(', ')
-          : '';
-        if (place) locations.add(place);
       }
     }
 
@@ -295,15 +277,15 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
       macs: Array.from(macs),
       locations: Array.from(locations),
     };
-  }, [result, resultsHistory, uploadedFiles, headerTraces]);
+  }, [result]);
 
   const macVisualMap = useMemo(() => {
     const mac = result?.macIntel;
     if (!mac) {
-      return {markers: [] as OsintMapMarker[], hasDirectPin: false, caption: ''};
+      return {markers: [] as OpenSourceMapMarker[], hasDirectPin: false, caption: ''};
     }
 
-    const markers: OsintMapMarker[] = [];
+    const markers: OpenSourceMapMarker[] = [];
     const seenIps = new Set<string>();
     let hasDirectPin = false;
 
@@ -413,10 +395,13 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
     return {markers, hasDirectPin, caption};
   }, [result?.macIntel, result?.geoIp, myIpTelemetry]);
 
-  const profileLocationMarkers = useMemo<OsintMapMarker[]>(() => {
-    const markers: OsintMapMarker[] = [];
+  const profileLocationMarkers = useMemo<OpenSourceMapMarker[]>(() => {
+    const markers: OpenSourceMapMarker[] = [];
+    const seenCoords = new Set<string>();
     for (const [idx, loc] of (result?.profileLocations ?? []).entries()) {
       if (typeof loc.latitude === 'number' && typeof loc.longitude === 'number') {
+        const coordKey = `${loc.latitude.toFixed(4)},${loc.longitude.toFixed(4)}`;
+        seenCoords.add(coordKey);
         markers.push({
           id: `profile-loc-${idx}-${loc.latitude.toFixed(4)}-${loc.longitude.toFixed(4)}`,
           title: `${loc.locationText} (${loc.source})`,
@@ -427,11 +412,72 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
           kind: loc.confidence === 'high' ? 'exif' : 'clue',
           lat: loc.latitude,
           lng: loc.longitude,
+          timestamp: loc.publishedAt || result?.timestamp,
+          provider: `${loc.source} (Public Profile Disclosure)`,
+          metadata: loc.evidenceUrl ? {url: loc.evidenceUrl} : undefined,
         });
       }
     }
+    for (const [idx, acct] of (result?.usernameChecks ?? []).entries()) {
+      if (
+        acct.status === 'found' &&
+        typeof acct.latitude === 'number' &&
+        typeof acct.longitude === 'number'
+      ) {
+        const coordKey = `${acct.latitude.toFixed(4)},${acct.longitude.toFixed(4)}`;
+        if (seenCoords.has(coordKey)) continue;
+        seenCoords.add(coordKey);
+        markers.push({
+          id: `social-acct-loc-${acct.platform}-${idx}`,
+          title: `${acct.locationLabel || acct.platform} (${acct.platform})`,
+          subtitle:
+            acct.resolvedAddress ||
+            `${acct.locationSource || 'Public Profile'} · ${acct.handle || acct.platform}`,
+          kind: acct.locationPrecision === 'exact_venue' ? 'exif' : 'clue',
+          lat: acct.latitude,
+          lng: acct.longitude,
+          timestamp: result?.timestamp,
+          provider: `${acct.platform} Public Profile`,
+          metadata: {url: acct.url},
+        });
+      }
+    }
+    if (
+      result?.geoIp &&
+      typeof result.geoIp.latitude === 'number' &&
+      typeof result.geoIp.longitude === 'number'
+    ) {
+      const isInfraServer =
+        result.geoIp.locationRole === 'hosting_server' ||
+        result.geoIp.locationRole === 'social_platform_cdn';
+      markers.push({
+        id: `social-host-geoip-${result.geoIp.ip}`,
+        title: `${isInfraServer ? 'Server Host IP' : 'IP'} ${result.geoIp.ip}${
+          result.geoIp.resolvedHost ? ` (${result.geoIp.resolvedHost})` : ''
+        }`,
+        subtitle: [
+          [result.geoIp.city, result.geoIp.region, result.geoIp.country].filter(Boolean).join(', ') ||
+            'Public Network Routing Node',
+          result.geoIp.org || result.geoIp.isp,
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        kind: 'ip',
+        lat: result.geoIp.latitude,
+        lng: result.geoIp.longitude,
+        timestamp: result.geoIp.updatedAt || result.timestamp,
+        provider:
+          result.geoIp.attribution || 'FindMe Inbuilt Secure IP Geolocator (IPWhois / IPinfo)',
+        metadata: {
+          ip: result.geoIp.ip,
+          resolvedHost: result.geoIp.resolvedHost,
+          isp_org: result.geoIp.org ?? result.geoIp.isp,
+          locationRole: result.geoIp.locationRole,
+        },
+      });
+    }
     return markers;
-  }, [result?.profileLocations]);
+  }, [result?.profileLocations, result?.usernameChecks, result?.geoIp, result?.timestamp]);
 
   // Chronos cross-session drift comparison against older snapshots of the same target
   const chronosDrift = useMemo(() => {
@@ -578,7 +624,7 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
           {[
             {
               title: 'Hunt a Name & Its Sites',
-              desc: 'Uses CheckUsername.io + gaming & developer probes across 45+ sites and matching websites',
+              desc: 'Probes social networks, developer hubs, gaming networks & public directories directly in-app',
               target: 'mrbeast',
               type: 'username' as TargetType,
               icon: UserCheck,
@@ -634,8 +680,11 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
     );
   }
 
-  const foundAccounts = result.usernameChecks?.filter((c) => c.status === 'found') ?? [];
-  const checkLinkAccounts = result.usernameChecks?.filter((c) => c.status === 'check_link') ?? [];
+  const foundAccounts =
+    result.usernameChecks?.filter((c) => c.status === 'found' && c.matchConfidence !== 'uncorrelated') ?? [];
+  const uncorrelatedAccounts =
+    result.usernameChecks?.filter((c) => c.status === 'found' && c.matchConfidence === 'uncorrelated') ?? [];
+  const unmatchedAccounts = result.usernameChecks?.filter((c) => c.status !== 'found') ?? [];
   const securityHeadersPassed =
     result.httpSurface?.securityHeaders.filter((h) => h.present).length ?? 0;
   const securityHeadersTotal = result.httpSurface?.securityHeaders.length ?? 0;
@@ -652,51 +701,112 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
     mac: 'MAC Address',
   };
 
-  const showDomainIp = true;
-  const showUserSocial = true;
-  const showEmail = true;
-  const showThreatMeta = true;
-  const showFinancial = true;
+  const showExecutiveBlock = dossierLens === 'all' || dossierLens === 'executive';
+  const showThreatBlock = dossierLens === 'all' || dossierLens === 'threat';
+  const showAccountsBlock = dossierLens === 'all' || dossierLens === 'accounts';
+  const showNetworkBlock = dossierLens === 'all' || dossierLens === 'network';
 
   return (
     <div className="space-y-6">
-      {/* UNIFIED SUBJECT CASE FILE (COLLECTIVE ALL-SOURCE DOSSIER) */}
+      {/* Quick Intelligence Lens Switcher — instant focus without switching pages */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 text-xs">
+          {(
+            [
+              ['all', 'All Intelligence'],
+              ['executive', 'Identity & Assets'],
+              ['threat', 'Threat Intel & IOCs'],
+              ['accounts', 'Accounts & Meta'],
+              ['network', 'Network & Geo'],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setDossierLens(id)}
+              className={`px-3 py-1.5 font-medium rounded-md transition-colors whitespace-nowrap ${
+                dossierLens === id
+                  ? 'bg-slate-900 dark:bg-blue-600 text-white'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        {result.autonomousLog && result.autonomousLog.length > 0 && (
+          <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+            Auto-Pilot · {result.autonomousLog.length} hops · {result.durationMs}ms
+          </span>
+        )}
+      </div>
+
+      {/* UNIFIED SUBJECT CASE FILE (ANSWER-FIRST EXECUTIVE DOSSIER) */}
       {result && (
         <section id="fact-sheet" className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-5 lg:p-6 space-y-5">
           <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800">
             <div>
               <div className="inline-flex items-center gap-2 text-[11px] font-mono uppercase tracking-wider text-blue-600 dark:text-blue-400 font-semibold">
-                <span>Executive Subject Fact Sheet</span>
+                <span>FindMe Entity Dossier</span>
                 <span>·</span>
                 <span className="text-emerald-600 dark:text-emerald-400">
                   {result.executiveProfile?.confidenceGrade || 'A1 Grounded Intelligence'}
                 </span>
               </div>
-              <h1 className="mt-1.5 text-xl lg:text-2xl font-bold text-slate-900 dark:text-slate-100 flex flex-wrap items-center gap-3">
+              <h1 className="mt-1.5 text-xl lg:text-2xl font-bold text-slate-900 dark:text-slate-100 flex flex-wrap items-center gap-2.5">
                 <span>{result.executiveProfile?.fullName || result.target}</span>
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                  {result.executiveProfile?.vitalStatus || (result.detectedType === 'username' ? 'Living / Active' : 'Active Public Entity')}
+                <span className="px-2 py-0.5 rounded-md text-xs font-mono font-semibold bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/20">
+                  {result.executiveProfile?.vitalStatus || (result.detectedType === 'username' ? 'Living / Active' : 'Active Entity')}
                 </span>
                 <span className="px-2 py-0.5 rounded-md text-xs font-mono font-normal bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
                   {friendlyTypeNames[result.detectedType]}
                 </span>
               </h1>
-              <p className="mt-1 text-xs text-slate-600 dark:text-slate-400 max-w-3xl leading-relaxed">
+              {result.activeHints &&
+                (result.activeHints.targetName ||
+                  result.activeHints.preferredSite ||
+                  result.activeHints.locationHint ||
+                  result.activeHints.ipAddress ||
+                  (result.activeHints.metaUsernames && result.activeHints.metaUsernames.length > 0)) && (
+                <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-600 dark:text-slate-300">
+                  <span className="text-slate-400">Scope Filters:</span>
+                  {result.activeHints.targetName && (
+                    <span className="px-2 py-0.5 rounded bg-blue-500/10 text-blue-700 dark:text-blue-300 border border-blue-500/20">
+                      Name: {result.activeHints.targetName}
+                    </span>
+                  )}
+                  {result.activeHints.ipAddress && (
+                    <span className="px-2 py-0.5 rounded bg-blue-500/10 text-blue-700 dark:text-blue-300 border border-blue-500/20">
+                      IP: {result.activeHints.ipAddress}
+                    </span>
+                  )}
+                  {result.activeHints.metaUsernames && result.activeHints.metaUsernames.length > 0 && (
+                    <span className="px-2 py-0.5 rounded bg-blue-500/10 text-blue-700 dark:text-blue-300 border border-blue-500/20">
+                      Meta/Social: {result.activeHints.metaUsernames.join(', ')}
+                    </span>
+                  )}
+                  {result.activeHints.preferredSite && (
+                    <span className="px-2 py-0.5 rounded bg-blue-500/10 text-blue-700 dark:text-blue-300 border border-blue-500/20">
+                      Site: {result.activeHints.preferredSite}
+                    </span>
+                  )}
+                  {result.activeHints.locationHint && (
+                    <span className="px-2 py-0.5 rounded bg-blue-500/10 text-blue-700 dark:text-blue-300 border border-blue-500/20">
+                      Location: {result.activeHints.locationHint}
+                    </span>
+                  )}
+                </div>
+              )}
+              <p className="mt-2 text-xs text-slate-600 dark:text-slate-400 max-w-3xl leading-relaxed">
                 {result.executiveProfile?.executiveSummary ||
-                  'Structured executive outline synthesized across verified corporate registries, SEC EDGAR filings, Wikidata knowledge graph, and public social telemetry.'}
+                  `Verified public intelligence dossier scoped strictly to ${result.target}.`}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
-              {onCheckMyIp && (
-                <button
-                  type="button"
-                  onClick={onCheckMyIp}
-                  disabled={loadingMyIp}
-                  className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
-                >
-                  {loadingMyIp ? 'Checking IP…' : myIpTelemetry ? `My IP: ${myIpTelemetry.ip}` : "Attach What's My IP"}
-                </button>
+              {renderSaveButton(
+                result.target,
+                result.detectedType,
+                `${friendlyTypeNames[result.detectedType]} Target`
               )}
               {onDownloadHtmlReport && (
                 <button
@@ -721,59 +831,78 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
             </div>
           </div>
 
-          {/* Clean Structured Fact Sheet Grid */}
+          {/* Clean Structured Fact Sheet Grid (Zero Fabricated Defaults) */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
             <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 space-y-1">
-              <div className="text-slate-500 dark:text-slate-400 font-medium">Vital / Living Status</div>
+              <div className="text-slate-500 dark:text-slate-400 font-medium">Vital / Entity Status</div>
               <div className="font-semibold text-sm text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
                 <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
-                <span>{result.executiveProfile?.vitalStatus || 'Living / Active'}</span>
+                <span>{result.executiveProfile?.vitalStatus || 'Active'}</span>
               </div>
               <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                {result.executiveProfile?.citizenshipOrOrigin ? `Origin: ${result.executiveProfile.citizenshipOrOrigin}` : 'Verified Public Figure'}
+                {result.executiveProfile?.citizenshipOrOrigin
+                  ? `Origin: ${result.executiveProfile.citizenshipOrOrigin}`
+                  : `Type: ${friendlyTypeNames[result.detectedType]}`}
               </div>
             </div>
 
             <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 space-y-1">
-              <div className="text-slate-500 dark:text-slate-400 font-medium">Estimated Net Worth / Holdings</div>
-              <div className="font-semibold text-sm text-slate-900 dark:text-slate-100 truncate" title={result.executiveProfile?.estimatedNetWorthOrHoldings}>
-                {result.executiveProfile?.estimatedNetWorthOrHoldings || result.oracle?.businessAssets?.[0]?.name || 'High Net Worth Stakeholder'}
+              <div className="text-slate-500 dark:text-slate-400 font-medium">Net Worth / Valuation</div>
+              <div
+                className="font-semibold text-sm text-slate-900 dark:text-slate-100 truncate"
+                title={result.executiveProfile?.estimatedNetWorthOrHoldings || 'Not publicly disclosed'}
+              >
+                {result.executiveProfile?.estimatedNetWorthOrHoldings || 'Not publicly disclosed'}
               </div>
-              <div className="text-[11px] text-emerald-600 dark:text-emerald-400 truncate">
-                Bloomberg / Forbes Index &amp; SEC Equity
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                {result.executiveProfile?.estimatedNetWorthOrHoldings
+                  ? 'Public Filings & Wealth Index'
+                  : 'Verified public filings only'}
               </div>
             </div>
 
             <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 space-y-1">
-              <div className="text-slate-500 dark:text-slate-400 font-medium">Known Residence / Base HQ</div>
-              <div className="font-semibold text-sm text-slate-900 dark:text-slate-100 truncate" title={result.executiveProfile?.primaryResidenceOrBase}>
+              <div className="text-slate-500 dark:text-slate-400 font-medium">Verified Residence / Base</div>
+              <div
+                className="font-semibold text-sm text-slate-900 dark:text-slate-100 truncate"
+                title={
+                  result.executiveProfile?.primaryResidenceOrBase ||
+                  result.profileLocations?.[0]?.resolvedAddress ||
+                  result.profileLocations?.[0]?.locationText ||
+                  'Not publicly disclosed'
+                }
+              >
                 {result.executiveProfile?.primaryResidenceOrBase ||
                   result.profileLocations?.[0]?.resolvedAddress ||
                   result.profileLocations?.[0]?.locationText ||
-                  (result.geoIp ? [result.geoIp.city, result.geoIp.country].filter(Boolean).join(', ') : 'Austin, Texas, USA')}
+                  (result.geoIp && result.detectedType !== 'username'
+                    ? [result.geoIp.city, result.geoIp.country].filter(Boolean).join(', ') || 'Not publicly disclosed'
+                    : 'Not publicly disclosed')}
               </div>
               <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                Official Base &amp; Corporate HQ
+                {result.profileLocations?.[0]?.source || (result.geoIp && result.detectedType !== 'username' ? 'Network Routing / RDAP' : 'Public bio / registry only')}
               </div>
             </div>
 
             <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 space-y-1">
-              <div className="text-slate-500 dark:text-slate-400 font-medium">Verified Official Profiles</div>
+              <div className="text-slate-500 dark:text-slate-400 font-medium">Verified Accounts</div>
               <div className="font-semibold text-sm text-slate-900 dark:text-slate-100">
-                {foundAccounts.length > 0 ? `${foundAccounts.length} Verified Profile${foundAccounts.length === 1 ? '' : 's'}` : 'Public Footprint Verified'}
+                {foundAccounts.length > 0
+                  ? `${foundAccounts.length} Verified Profile${foundAccounts.length === 1 ? '' : 's'}`
+                  : '0 Public Accounts Confirmed'}
               </div>
               <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                {foundAccounts.map((a) => a.platform).slice(0, 3).join(', ') || 'X (Twitter), LinkedIn & Web'}
+                {foundAccounts.map((a) => a.platform).slice(0, 3).join(', ') || 'No verified profiles'}
               </div>
             </div>
           </div>
 
-          {/* Primary Roles & Enterprises Pills */}
+          {/* Primary Roles & Enterprises */}
           {result.executiveProfile?.primaryRolesAndAffiliations && result.executiveProfile.primaryRolesAndAffiliations.length > 0 && (
             <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 space-y-2 text-xs">
               <div className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-2">
                 <Building2 className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                <span>Primary Roles, Enterprises &amp; Corporate Affiliations</span>
+                <span>Primary Roles, Enterprises &amp; Affiliations</span>
               </div>
               <div className="flex flex-wrap gap-2">
                 {result.executiveProfile.primaryRolesAndAffiliations.map((role, rIdx) => (
@@ -789,16 +918,16 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
             </div>
           )}
 
-          {/* Key Corporate Holdings & SEC Filings */}
+          {/* Key Corporate Holdings & Linked Assets */}
           {result.executiveProfile?.keyHoldingsOrEnterprises && result.executiveProfile.keyHoldingsOrEnterprises.length > 0 && (
-            <div className="space-y-2 text-xs">
+            <div id="holdings-assets" className="space-y-2 text-xs">
               <div className="font-semibold text-slate-800 dark:text-slate-200 flex items-center justify-between">
                 <span className="flex items-center gap-2">
                   <CreditCard className="w-4 h-4 text-emerald-500" />
-                  <span>Key Corporate Holdings &amp; Public Securities</span>
+                  <span>Linked Holdings, Companies &amp; Public Assets</span>
                 </span>
                 <span className="text-[11px] text-slate-500">
-                  {result.executiveProfile.keyHoldingsOrEnterprises.length} Assets Indexed
+                  {result.executiveProfile.keyHoldingsOrEnterprises.length} Linked
                 </span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
@@ -808,8 +937,19 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
                     className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40 flex flex-col justify-between gap-1"
                   >
                     <div>
-                      <div className="font-semibold text-slate-900 dark:text-slate-100 text-xs">
-                        {holding.name}
+                      <div className="font-semibold text-slate-900 dark:text-slate-100 text-xs flex items-center justify-between gap-2">
+                        <span className="truncate">{holding.name}</span>
+                        {holding.url && (
+                          <a
+                            href={holding.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-blue-600 dark:text-blue-400 shrink-0"
+                            aria-label={`Open ${holding.name} filing`}
+                          >
+                            <ArrowUpRight className="w-3.5 h-3.5" />
+                          </a>
+                        )}
                       </div>
                       <div className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
                         {holding.roleOrStake}
@@ -826,11 +966,11 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
             </div>
           )}
 
-          {/* Subject Portrait Strip + Collective Telemetry Summary */}
+          {/* Subject Visuals + Target-Scoped Intelligence Telemetry (No Cross-Target Mixing) */}
           <div className="grid grid-cols-1 lg:grid-cols-4 gap-4">
             <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800 space-y-2">
               <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                Subject Visuals &amp; Portraits ({collectedPortraits.length})
+                Verified Target Visuals ({collectedPortraits.length})
               </div>
               {collectedPortraits.length > 0 ? (
                 <div className="flex flex-wrap gap-2">
@@ -850,33 +990,55 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
                 </div>
               ) : (
                 <div className="text-xs text-slate-500 dark:text-slate-400">
-                  No public avatar or uploaded photo portrait yet. Upload a photo or search a handle/email to pull visuals.
+                  No public portrait found for this target.
                 </div>
               )}
             </div>
 
-            <div className="lg:col-span-3 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+            <div className="lg:col-span-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
               <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800 space-y-1">
-                <div className="text-slate-500 dark:text-slate-400">Case Scope &amp; History</div>
+                <div className="text-slate-500 dark:text-slate-400">Target Isolation &amp; Assets</div>
                 <div className="font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                  {Math.max(1, resultsHistory.length)} target{resultsHistory.length === 1 ? '' : 's'} · {uploadedFiles.length} file{uploadedFiles.length === 1 ? '' : 's'} · {headerTraces.length} trace{headerTraces.length === 1 ? '' : 's'}
+                  {result.oracle?.businessAssets.length ?? 0} linked asset{(result.oracle?.businessAssets.length ?? 0) === 1 ? '' : 's'} · {result.entities.length} entities
                 </div>
                 <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                  {collectiveIps.length > 0 ? `IPs: ${collectiveIps.slice(0, 3).join(', ')}` : 'No IPs resolved yet'}
+                  {collectiveIps.length > 0 ? `Resolved IP: ${collectiveIps.slice(0, 2).join(', ')}` : `Strictly scoped to ${result.target}`}
                 </div>
               </div>
 
               <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800 space-y-1">
-                <div className="text-slate-500 dark:text-slate-400">Shodan Host Exposure</div>
+                <div className="text-slate-500 dark:text-slate-400">Threat &amp; Malware Feeds</div>
+                <div
+                  className={`font-mono font-semibold tabular-nums ${
+                    (result.threatIntel?.matches.length ?? 0) > 0
+                      ? 'text-red-600 dark:text-red-400'
+                      : 'text-emerald-600 dark:text-emerald-400'
+                  }`}
+                >
+                  {(result.threatIntel?.matches.length ?? 0) > 0
+                    ? `${result.threatIntel!.matches.length} Active IOC Hit${result.threatIntel!.matches.length === 1 ? '' : 's'}`
+                    : `${result.threatIntel?.feedsChecked.filter((f) => f.status !== 'unavailable').length ?? 0} Feeds · Clean`}
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                  {result.threatIntel?.matches[0]
+                    ? `${result.threatIntel.matches[0].feedSource}: ${result.threatIntel.matches[0].malwareFamily || result.threatIntel.matches[0].threatType}`
+                    : 'Feodo · ThreatFox · URLhaus · KEV'}
+                </div>
+              </div>
+
+              <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800 space-y-1">
+                <div className="text-slate-500 dark:text-slate-400">
+                  {result.ipOsint ? 'Host Exposure (Shodan)' : 'Evidence Verification'}
+                </div>
                 <div className="font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
                   {result.ipOsint
                     ? `${result.ipOsint.openPorts.length} open port${result.ipOsint.openPorts.length === 1 ? '' : 's'} · ${result.ipOsint.vulns.length} CVE${result.ipOsint.vulns.length === 1 ? '' : 's'}`
-                    : 'Run IP / Domain scan'}
+                    : `${result.verity?.factsCount ?? 0} facts · ${result.verity?.assumptionsCount ?? 0} leads`}
                 </div>
                 <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                   {result.ipOsint?.openPorts.length
                     ? `Ports: ${result.ipOsint.openPorts.slice(0, 6).join(', ')}`
-                    : result.ipOsint?.networkClassification || 'Passive Shodan InternetDB ready'}
+                    : result.ipOsint?.networkClassification || `Confidence: ${(result.verity?.overallConfidence ?? 'medium').toUpperCase()}`}
                 </div>
               </div>
 
@@ -890,10 +1052,10 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
                           ? `${matches} public record match${matches === 1 ? '' : 'es'}`
                           : `${result.publicRecords.length} registries checked · Clear`;
                       })()
-                    : 'Not applicable to hash/IP'}
+                    : 'Not applicable to this target type'}
                 </div>
                 <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                  {myIpTelemetry ? `Analyst IP: ${myIpTelemetry.ip}` : 'FBI · Interpol · CourtListener · Wiki'}
+                  FBI · Interpol · CourtListener · Wikipedia
                 </div>
               </div>
             </div>
@@ -1032,8 +1194,278 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
         </section>
       )}
 
+      {/* INTEGRATED FACE & PHOTO SEARCH CORRELATION */}
+      {showExecutiveBlock && result.faceIntel && (
+        <section id="face-intel" className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
+            <div className="flex items-center gap-2.5">
+              <FileImage className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Integrated Face &amp; Visual Subject Correlation
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {result.faceIntel.summary}
+                </p>
+              </div>
+            </div>
+            <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+              pHash: {result.faceIntel.visualPerceptualHash || 'N/A'}
+            </span>
+          </div>
+
+          {(result.faceIntel.exifLocation || result.faceIntel.deviceClues.length > 0) && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                {result.faceIntel.exifLocation && (
+                  <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40">
+                    <div className="font-medium text-slate-500 dark:text-slate-400">Photo EXIF / Visual Location Clue</div>
+                    <div className="mt-0.5 font-semibold text-slate-900 dark:text-slate-100">
+                      {result.faceIntel.exifLocation.label}
+                    </div>
+                  </div>
+                )}
+                {result.faceIntel.deviceClues.length > 0 && (
+                  <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40">
+                    <div className="font-medium text-slate-500 dark:text-slate-400">Camera / Device Telemetry</div>
+                    <div className="mt-0.5 font-mono text-slate-900 dark:text-slate-100">
+                      {result.faceIntel.deviceClues.join(' · ')}
+                    </div>
+                  </div>
+                )}
+              </div>
+              {typeof result.faceIntel.exifLocation?.lat === 'number' &&
+                typeof result.faceIntel.exifLocation?.lng === 'number' && (
+                  <OpenSourceMap
+                    isDark={isDark}
+                    zoom={14}
+                    heightClass="h-64"
+                    caption={`Photo EXIF GPS Location · ${result.faceIntel.exifLocation.label}`}
+                    markers={[
+                      {
+                        id: 'face-exif-gps',
+                        title: 'Uploaded Photo EXIF GPS',
+                        subtitle: result.faceIntel.exifLocation.label,
+                        kind: 'exif',
+                        lat: result.faceIntel.exifLocation.lat,
+                        lng: result.faceIntel.exifLocation.lng,
+                      },
+                    ]}
+                  />
+                )}
+            </div>
+          )}
+
+          {result.faceIntel.faces.map((face) => (
+            <div key={face.id} className="space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-slate-900 dark:text-slate-100">
+                  {face.label} ({face.confidence} confidence)
+                </span>
+                {face.attributes?.features && face.attributes.features.length > 0 && (
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {face.attributes.features.slice(0, 4).join(' · ')}
+                  </span>
+                )}
+              </div>
+              {face.pulledResults && face.pulledResults.length > 0 && (
+                <div className="divide-y divide-slate-200 dark:divide-slate-800 rounded-lg border border-slate-200 dark:border-slate-800">
+                  {face.pulledResults.slice(0, 6).map((m, mIdx) => (
+                    <div key={`${m.url}-${mIdx}`} className="p-2.5 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                          {m.title}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          {m.source}{m.snippet ? ` · ${m.snippet}` : ''}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {m.pivotTarget && (
+                          <button
+                            type="button"
+                            onClick={() => onPivot(m.pivotTarget!, m.pivotType)}
+                            className="px-2 py-1 text-[11px] font-medium rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            Pivot
+                          </button>
+                        )}
+                        <a
+                          href={m.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-1"
+                        >
+                          <span>Open</span>
+                          <ArrowUpRight className="w-3 h-3" />
+                        </a>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ))}
+        </section>
+      )}
+
+      {/* LIVE THREAT INTELLIGENCE & MALWARE REPOSITORY CORRELATION */}
+      {showThreatBlock && result.threatIntel && (
+        <section id="threat-intel" className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-5 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
+            <div className="flex items-start gap-2.5">
+              {result.threatIntel.matches.length > 0 ? (
+                <ShieldAlert className="w-5 h-5 text-red-500 shrink-0 mt-0.5" />
+              ) : (
+                <ShieldCheck className="w-5 h-5 text-emerald-500 shrink-0 mt-0.5" />
+              )}
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Live Threat Intelligence &amp; Malware Repository Correlation
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                  Correlated {result.threatIntel.correlatedIocs.length} target IOC(s) against {result.threatIntel.feedsChecked.filter((f) => f.status !== 'unavailable').length} live public malware feeds (Feodo C2, ThreatFox, URLhaus, MalwareBazaar, CISA KEV, Spamhaus DROP, Blocklist.de, Tor).
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <span
+                className={`px-2.5 py-1 text-xs font-mono font-bold rounded-md border tabular-nums ${
+                  result.threatIntel.matches.length > 0
+                    ? 'bg-red-500/10 text-red-600 dark:text-red-400 border-red-500/30'
+                    : 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
+                }`}
+              >
+                {result.threatIntel.matches.length > 0
+                  ? `${result.threatIntel.matches.length} Malware / KEV Hit(s)`
+                  : '0 Active Malware Hits'}
+              </span>
+              {onOpenThreatFeeds && (
+                <button
+                  type="button"
+                  onClick={onOpenThreatFeeds}
+                  className="px-3 py-1 text-xs font-semibold rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  Open Threat Feeds
+                </button>
+              )}
+            </div>
+          </div>
+
+          {result.threatIntel.matches.length > 0 ? (
+            <div className="divide-y divide-slate-200 dark:divide-slate-800 rounded-lg border border-red-200 dark:border-red-900/50 bg-red-50/30 dark:bg-red-950/10">
+              {result.threatIntel.matches.map((m, idx) => (
+                <div key={`${m.feedSource}-${m.ioc}-${idx}`} className="p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="px-1.5 py-0.5 rounded border border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-400 font-mono text-[10px] font-bold uppercase">
+                        {m.severity}
+                      </span>
+                      <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 break-all">
+                        {m.ioc}
+                      </span>
+                      <span className="text-slate-400">·</span>
+                      <span className="font-medium text-red-600 dark:text-red-400">
+                        {m.malwareFamily || m.threatType}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-slate-700 dark:text-slate-300">{m.feedSource}</span>
+                      <span>·</span>
+                      <span>{m.threatType}</span>
+                      <span>·</span>
+                      <span className="font-mono tabular-nums">Confidence {m.confidence}%</span>
+                    </div>
+                    {m.details && <div className="text-[11px] text-slate-500 dark:text-slate-400">{m.details}</div>}
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {renderSaveButton(m.ioc, m.iocType === 'ip' ? 'ip' : m.iocType === 'hash' ? 'hash' : 'domain', `${m.feedSource} Threat IOC`)}
+                    {m.referenceUrl && (
+                      <a
+                        href={m.referenceUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded border border-slate-200 dark:border-slate-700 text-blue-600 dark:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        <span>Record</span>
+                        <ArrowUpRight className="w-3 h-3" />
+                      </a>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+              {result.threatIntel.feedsChecked.map((feed) => (
+                <div
+                  key={feed.source}
+                  className="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 flex items-center justify-between gap-2"
+                >
+                  <span className="font-medium text-slate-700 dark:text-slate-300 truncate">{feed.source}</span>
+                  <span
+                    className={`font-mono uppercase font-semibold shrink-0 ${
+                      feed.status === 'unavailable'
+                        ? 'text-slate-400'
+                        : 'text-emerald-600 dark:text-emerald-400'
+                    }`}
+                  >
+                    {feed.status === 'unavailable' ? 'N/A' : 'Clean'}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* AUTONOMOUS EXECUTION HOPS */}
+      {(dossierLens === 'all' || showThreatBlock || showExecutiveBlock) && result.autonomousLog && result.autonomousLog.length > 0 && (
+        <section id="autonomous-log" className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-5 space-y-3">
+          <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-slate-800">
+            <div className="flex items-center gap-2">
+              <Cpu className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Autonomous Pipeline Trace ({result.autonomousLog.length} Hops)
+              </h3>
+            </div>
+            <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+              {result.durationMs}ms total
+            </span>
+          </div>
+          <div className="divide-y divide-slate-200 dark:divide-slate-800 rounded-lg border border-slate-200 dark:border-slate-800 text-xs">
+            {result.autonomousLog.map((step) => (
+              <div key={step.hop} className="p-3 flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono font-semibold text-blue-600 dark:text-blue-400 tabular-nums">
+                      HOP {step.hop}
+                    </span>
+                    <span className="font-semibold text-slate-900 dark:text-slate-100">{step.action}</span>
+                    <span className="text-slate-400">·</span>
+                    <span className="font-mono text-slate-600 dark:text-slate-300 truncate max-w-xs">
+                      {step.target}
+                    </span>
+                  </div>
+                  <div className="text-slate-600 dark:text-slate-400">{step.findings}</div>
+                </div>
+                <span
+                  className={`font-mono text-[10px] font-semibold uppercase px-2 py-0.5 rounded border shrink-0 ${
+                    step.outcome === 'resolved'
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                      : 'border-slate-300 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  {step.outcome.replace(/_/g, ' ')}
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* Enterprise Threat Score & Multi-Hop Correlation Engine */}
-      {result.threatAssessment && (
+      {showThreatBlock && result.threatAssessment && (
         <section id="threat-telemetry" className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
@@ -1099,7 +1531,7 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
       )}
 
       {/* VERITY: CONTRADICTION DETECTION, SOURCE RELIABILITY & FACTS VS ASSUMPTIONS */}
-      {result.verity && (
+      {(showThreatBlock || showExecutiveBlock) && result.verity && (
         <section id="verity-facts" className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-5 space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
             <div className="flex items-start gap-2.5">
@@ -1247,7 +1679,7 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
       )}
 
       {/* ORACLE: GAP ANALYSIS, SOURCE-BACKED EXPLANATIONS & PEOPLE ↔ BUSINESSES ↔ ASSETS */}
-      {result.oracle && (
+      {showExecutiveBlock && result.oracle && (
         <section id="oracle-assets" className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-5 space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
             <div className="flex items-start gap-2.5">
@@ -1417,8 +1849,32 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
         </section>
       )}
 
+      {/* INLINE NEXUS ENTITY & ASSET RELATIONSHIP GRAPH (SCOPED STRICTLY TO THIS TARGET) */}
+      {(showExecutiveBlock || showNetworkBlock) && (
+        <section id="nexus-graph" className="space-y-2">
+          <div className="flex items-center justify-between px-1">
+            <div className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300">
+              <Share2 className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+              <span>Inline Entity &amp; Asset Graph (Single-Target View)</span>
+            </div>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              Isolated from prior searches
+            </span>
+          </div>
+          <EntityGraphView
+            result={result}
+            embedded
+            customLinks={customLinks}
+            onAddCustomLink={onAddCustomLink ?? (() => {})}
+            onPivot={onPivot}
+            onPinObservable={onPinObservable}
+            pinnedValues={pinnedValues}
+          />
+        </section>
+      )}
+
       {/* CHRONOS: EVENT TIMELINE RECONSTRUCTION & CROSS-SESSION STATE DRIFT */}
-      {((result.chronos && result.chronos.length > 0) || chronosDrift) && (
+      {(showExecutiveBlock || showNetworkBlock) && ((result.chronos && result.chronos.length > 0) || chronosDrift) && (
         <section id="chronos-timeline" className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-5 space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
             <div className="flex items-start gap-2.5">
@@ -1496,102 +1952,9 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
           )}
         </section>
       )}
-      <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-6">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="min-w-0">
-            <div className="text-xs text-slate-500 dark:text-slate-400">
-              {friendlyTypeNames[result.detectedType]} Report
-            </div>
-            <h2 className="mt-1 text-2xl font-bold font-mono text-slate-900 dark:text-slate-100 break-all">
-              {result.target}
-            </h2>
-            <p className="mt-2 text-sm text-slate-600 dark:text-slate-300">
-              {result.detectedType === 'domain' || result.detectedType === 'url'
-                ? [
-                    result.rdap?.registrar ? `Registered with ${result.rdap.registrar}` : null,
-                    result.geoIp?.city || result.geoIp?.country
-                      ? `Hosted in ${[result.geoIp.city, result.geoIp.country].filter(Boolean).join(', ')}`
-                      : null,
-                    foundAccounts.length > 0 ? `${foundAccounts.length} matching brand profiles` : null,
-                  ]
-                    .filter(Boolean)
-                    .join(' · ') || 'Public website telemetry collected.'
-                : result.detectedType === 'ip'
-                  ? [
-                      result.geoIp?.org ?? result.geoIp?.isp
-                        ? `Operated by ${result.geoIp.org ?? result.geoIp.isp}`
-                        : null,
-                      result.geoIp?.city || result.geoIp?.country
-                        ? `Located in ${[result.geoIp.city, result.geoIp.country].filter(Boolean).join(', ')}`
-                        : null,
-                    ]
-                      .filter(Boolean)
-                      .join(' · ') || 'Public IP details collected.'
-                  : result.detectedType === 'username'
-                    ? [
-                        `Found on ${foundAccounts.length} of ${result.usernameChecks?.length ?? 0} social, gaming & developer sites`,
-                        result.discoveredSites && result.discoveredSites.length > 0
-                          ? `${result.discoveredSites.length} matching websites found`
-                          : null,
-                        result.webMentions && result.webMentions.length > 0
-                          ? `${result.webMentions.length} web mentions`
-                          : null,
-                      ]
-                        .filter(Boolean)
-                        .join(' · ')
-                    : result.detectedType === 'email'
-                      ? `${result.emailIntel?.hasMx ? 'Mail server is active and can receive email' : 'No active mail server found'}${result.emailIntel?.gravatarFound ? ' · Public Gravatar profile found' : ''}.`
-                      : `Identified as ${result.hashIntel?.possibleTypes.join(' or ') ?? 'cryptographic fingerprint'}.`}
-            </p>
-          </div>
-          {renderSaveButton(
-            result.target,
-            result.detectedType,
-            `${friendlyTypeNames[result.detectedType]} Target`
-          )}
-        </div>
-
-        {/* 3 Simple Key Facts */}
-        <div className="mt-6 pt-5 border-t border-slate-200 dark:border-slate-800 grid grid-cols-1 md:grid-cols-3 gap-6">
-          <div>
-            <div className="text-xs text-slate-500 dark:text-slate-400">Accounts Found</div>
-            <div className="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
-              {result.usernameChecks
-                ? `${foundAccounts.length} across social, gaming & dev`
-                : result.rdap?.registrar ?? result.geoIp?.org ?? '—'}
-            </div>
-          </div>
-
-          <div>
-            <div className="text-xs text-slate-500 dark:text-slate-400">Matching Websites / Host</div>
-            <div className="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
-              {result.discoveredSites && result.discoveredSites.length > 0
-                ? `${result.discoveredSites.length} live domains (${result.discoveredSites[0].domain})`
-                : result.geoIp
-                  ? [result.geoIp.city, result.geoIp.country].filter(Boolean).join(', ')
-                  : result.emailIntel
-                    ? result.emailIntel.domain
-                    : `${result.entities.length} connected items`}
-            </div>
-          </div>
-
-          <div>
-            <div className="text-xs text-slate-500 dark:text-slate-400">Open Web &amp; Safety</div>
-            <div className="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
-              {result.webMentions && result.webMentions.length > 0
-                ? `${result.webMentions.length} live web mentions & profiles`
-                : result.httpSurface
-                  ? `${securityHeadersPassed} of ${securityHeadersTotal} web protections active`
-                  : result.emailIntel
-                    ? `Anti-spoofing: ${result.emailIntel.spfRecord ? 'SPF On' : 'No SPF'} · ${result.emailIntel.dmarcRecord ? 'DMARC On' : 'No DMARC'}`
-                    : 'Ready to search open web'}
-            </div>
-          </div>
-        </div>
-      </section>
 
       {/* FINANCIAL INTELLIGENCE & TRANSACTION FORENSICS */}
-      {showFinancial && result.transactionIntel && (
+      {showExecutiveBlock && result.transactionIntel && (
         <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
@@ -1760,8 +2123,11 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
       )}
 
       {/* OWNER, LOCATION & HISTORY (DOMAIN / IP / URL / EMAIL) */}
-      {(showDomainIp || (showEmail && result.detectedType === 'email')) && (result.rdap || result.geoIp || result.wayback?.available) && (
-        <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-5 space-y-4">
+      {(showNetworkBlock || showExecutiveBlock) && (result.rdap || result.geoIp || result.wayback?.available) && (
+        <section
+          id={result.detectedType === 'username' ? 'infra-location' : 'location-hq'}
+          className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-5 space-y-4"
+        >
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
@@ -1833,7 +2199,7 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
 
           {result.detectedType !== 'mac' && result.geoIp?.latitude !== undefined && result.geoIp?.longitude !== undefined && (
             <div className="space-y-2">
-              <OsintGoogleMap
+              <OpenSourceMap
                 isDark={isDark}
                 zoom={result.detectedType === 'ip' ? 10 : 8}
                 caption={`${
@@ -1860,6 +2226,14 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
                     kind: 'ip',
                     lat: result.geoIp.latitude,
                     lng: result.geoIp.longitude,
+                    timestamp: result.geoIp.updatedAt || result.timestamp,
+                    provider:
+                      result.geoIp.attribution || 'IPWhois / IPinfo Public GeoIP (Open-Source Attribution)',
+                    metadata: {
+                      ip: result.geoIp.ip,
+                      resolvedHost: result.geoIp.resolvedHost,
+                      isp_org: result.geoIp.org ?? result.geoIp.isp,
+                    },
                   },
                 ]}
               />
@@ -1975,7 +2349,7 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
       )}
 
       {/* MAC ADDRESS HARDWARE VENDOR & LEGAL WI-FI BSSID LOCATION */}
-      {showDomainIp && result.macIntel && (
+      {showNetworkBlock && result.macIntel && (
         <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-5 space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
@@ -2148,7 +2522,7 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
 
           {macVisualMap.markers.length > 0 && (
             <div className="space-y-3">
-              <OsintGoogleMap
+              <OpenSourceMap
                 isDark={isDark}
                 zoom={macVisualMap.hasDirectPin ? 13 : 10}
                 caption={macVisualMap.caption}
@@ -2245,12 +2619,12 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
                     )}
                   </div>
                   <a
-                    href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${loc.latitude},${loc.longitude}`)}`}
+                    href={`https://www.openstreetmap.org/?mlat=${encodeURIComponent(String(loc.latitude))}&mlon=${encodeURIComponent(String(loc.longitude))}#map=16/${encodeURIComponent(String(loc.latitude))}/${encodeURIComponent(String(loc.longitude))}`}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-blue-600 dark:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
                   >
-                    <span>Open in Google Maps</span>
+                    <span>OpenStreetMap</span>
                     <ArrowUpRight className="w-3.5 h-3.5" />
                   </a>
                 </div>
@@ -2287,42 +2661,162 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
         </section>
       )}
 
-      {/* PUBLIC PROFILE LOCATIONS & VISUAL MAP (MULTI-PASS USERNAME HUNT) */}
-      {showUserSocial && result.detectedType === 'username' && (
+      {/* LIVE PUBLIC ACTIVITY & PRESENCE WATCH */}
+      {(showAccountsBlock || showNetworkBlock) && (
+        <ActivityWatchCard
+          authSession={authSession}
+          result={result}
+          onPinObservable={onPinObservable}
+          pinnedValues={pinnedValues}
+        />
+      )}
+
+      {/* PUBLIC PROFILE LOCATIONS & VISUAL MAP (ACTIVE SOCIAL LOCATION HUNT) */}
+      {(showNetworkBlock || showAccountsBlock) &&
+        (result.detectedType === 'username' ||
+          (result.profileLocations && result.profileLocations.length > 0)) && (
         <section id="location-hq" className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-5 space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Public Profile Locations &amp; Account Geo-Hunt
+                Active Social Account Locations &amp; Geo-Hunt
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Multi-pass search across Instagram public metadata, social bios, developer/gaming APIs, and grounded web results with alias follow-up
+                Extracts and geocodes public location signals when location sharing is enabled on active social profiles (profile location, bio pin, business address, or public post check-ins)
               </p>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <a
-                href={`https://www.instagram.com/${encodeURIComponent(result.target.replace(/^@+/, ''))}/`}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
-              >
-                <span>Open Instagram</span>
-                <ArrowUpRight className="w-3.5 h-3.5" />
-              </a>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {result.activeHints?.preferredSite && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-blue-500/10 text-blue-700 dark:text-blue-300 font-mono text-xs border border-blue-500/30">
+                  <span>Filtered: {result.activeHints.preferredSite}</span>
+                </span>
+              )}
+              {(() => {
+                const allChecks = result.usernameChecks ?? [];
+                const verified = allChecks.filter(
+                  (a) => a.status === 'found' && a.matchConfidence !== 'uncorrelated'
+                );
+                const pref = result.activeHints?.preferredSite?.trim();
+                const prefLower = pref?.toLowerCase() ?? '';
+                const matchingPreferred = pref
+                  ? verified.find(
+                      (a) =>
+                        a.platform.toLowerCase().includes(prefLower) ||
+                        a.url.toLowerCase().includes(prefLower)
+                    ) ||
+                    allChecks.find(
+                      (a) =>
+                        a.platform.toLowerCase().includes(prefLower) ||
+                        a.url.toLowerCase().includes(prefLower)
+                    )
+                  : null;
+
+                if (pref) {
+                  const cleanHandle = (result.target || '')
+                    .replace(/^@+/, '')
+                    .replace(/\s+/g, '')
+                    .replace(/[^a-zA-Z0-9._-]/g, '');
+                  const encHandle = encodeURIComponent(cleanHandle);
+                  let fallbackUrl = matchingPreferred && /^https?:\/\//i.test(matchingPreferred.url) ? matchingPreferred.url : '';
+                  let fallbackLabel = matchingPreferred?.platform || pref;
+
+                  if (!fallbackUrl) {
+                    if (/tiktok/i.test(prefLower)) {
+                      fallbackLabel = 'TikTok';
+                      fallbackUrl = cleanHandle ? `https://www.tiktok.com/@${encHandle}` : 'https://www.tiktok.com/';
+                    } else if (/instagram/i.test(prefLower)) {
+                      fallbackLabel = 'Instagram';
+                      fallbackUrl = cleanHandle ? `https://www.instagram.com/${encHandle}/` : 'https://www.instagram.com/';
+                    } else if (/threads/i.test(prefLower)) {
+                      fallbackLabel = 'Threads';
+                      fallbackUrl = cleanHandle ? `https://www.threads.net/@${encHandle}` : 'https://www.threads.net/';
+                    } else if (/whatsapp|wa\.me/i.test(prefLower)) {
+                      fallbackLabel = 'WhatsApp';
+                      const digits = (result.target || '').replace(/[^0-9]/g, '');
+                      fallbackUrl = digits.length >= 7 ? `https://wa.me/${digits}` : 'https://web.whatsapp.com/';
+                    } else if (/facebook/i.test(prefLower)) {
+                      fallbackLabel = 'Facebook';
+                      fallbackUrl = cleanHandle ? `https://www.facebook.com/${encHandle}` : 'https://www.facebook.com/';
+                    } else if (/^(x|twitter)/i.test(prefLower) || /x\.com/i.test(prefLower)) {
+                      fallbackLabel = 'X';
+                      fallbackUrl = cleanHandle ? `https://x.com/${encHandle}` : 'https://x.com/';
+                    } else if (/reddit/i.test(prefLower)) {
+                      fallbackLabel = 'Reddit';
+                      fallbackUrl = cleanHandle ? `https://www.reddit.com/user/${encHandle}` : 'https://www.reddit.com/';
+                    } else if (/youtube/i.test(prefLower)) {
+                      fallbackLabel = 'YouTube';
+                      fallbackUrl = cleanHandle ? `https://www.youtube.com/@${encHandle}` : 'https://www.youtube.com/';
+                    } else if (pref.includes('.')) {
+                      fallbackUrl = `https://${pref}`;
+                    } else {
+                      fallbackUrl = `https://www.google.com/search?q=${encodeURIComponent(`${result.target} site:${pref}`)}`;
+                    }
+                  }
+
+                  return (
+                    <a
+                      href={fallbackUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20"
+                    >
+                      <span>Open {fallbackLabel} Profile</span>
+                      <ArrowUpRight className="w-3.5 h-3.5" />
+                    </a>
+                  );
+                }
+
+                if (verified.length > 0) {
+                  return (
+                    <a
+                      href="#verified-footprint"
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      <span>Verified Profiles ({verified.length})</span>
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    </a>
+                  );
+                }
+
+                return null;
+              })()}
             </div>
           </div>
 
-          {result.profileLocations && result.profileLocations.length > 0 ? (
+          {(profileLocationMarkers.length > 0 || (result.profileLocations && result.profileLocations.length > 0)) ? (
             <>
+              {result.geoIp && (
+                <div className="p-3 rounded-lg border border-indigo-200 dark:border-indigo-900/50 bg-indigo-50/50 dark:bg-indigo-950/20 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono font-bold text-indigo-700 dark:text-indigo-300">
+                      Auto-Resolved IP: {result.geoIp.ip}
+                    </span>
+                    {result.geoIp.resolvedHost && (
+                      <span className="font-mono text-slate-600 dark:text-slate-300">
+                        ({result.geoIp.resolvedHost})
+                      </span>
+                    )}
+                    <span className="text-slate-600 dark:text-slate-300">
+                      · {[result.geoIp.city, result.geoIp.region, result.geoIp.country].filter(Boolean).join(', ') || 'Public Network'}
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {result.geoIp.attribution || 'FindMe 24/7 Inbuilt IP Geolocator'}
+                  </span>
+                </div>
+              )}
+
               {profileLocationMarkers.length > 0 && (
-                <OsintGoogleMap
+                <OpenSourceMap
                   markers={profileLocationMarkers}
                   zoom={10}
-                  heightClass="h-64"
+                  heightClass="h-72"
                   isDark={isDark}
-                  caption={`Public Locations Found for @${result.target}`}
+                  caption={`Public Locations & Auto-Resolved IP for ${result.target}`}
                 />
               )}
+
+              {result.profileLocations && result.profileLocations.length > 0 && (
 
               <div className="divide-y divide-slate-200 dark:divide-slate-800 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/30">
                 {result.profileLocations.map((loc, idx) => (
@@ -2336,19 +2830,21 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
                         <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                           {loc.locationText}
                         </span>
-                        <span className="px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+                        <span aria-hidden="true" className="text-slate-400">·</span>
+                        <span className="text-xs text-slate-600 dark:text-slate-300">
                           {loc.source}
                         </span>
+                        <span aria-hidden="true" className="text-slate-400">·</span>
                         <span
-                          className={`px-1.5 py-0.5 rounded-md text-[10px] font-semibold uppercase ${
+                          className={`text-xs font-medium ${
                             loc.confidence === 'high'
-                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                              ? 'text-emerald-700 dark:text-emerald-300'
                               : loc.confidence === 'medium'
-                                ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                                : 'bg-slate-500/15 text-slate-600 dark:text-slate-400'
+                                ? 'text-amber-700 dark:text-amber-300'
+                                : 'text-slate-600 dark:text-slate-400'
                           }`}
                         >
-                          {loc.confidence}
+                          {loc.confidence === 'high' ? 'High confidence' : loc.confidence === 'medium' ? 'Medium confidence' : 'Low confidence'}
                         </span>
                       </div>
 
@@ -2369,16 +2865,16 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
                       {typeof loc.latitude === 'number' && typeof loc.longitude === 'number' && (
                         <a
-                          href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${loc.latitude},${loc.longitude}`)}`}
+                          href={`https://www.openstreetmap.org/?mlat=${encodeURIComponent(String(loc.latitude))}&mlon=${encodeURIComponent(String(loc.longitude))}#map=16/${encodeURIComponent(String(loc.latitude))}/${encodeURIComponent(String(loc.longitude))}`}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-medium text-blue-600 dark:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800"
                         >
-                          <span>Google Maps</span>
+                          <span>OpenStreetMap</span>
                           <ArrowUpRight className="w-3.5 h-3.5" />
                         </a>
                       )}
-                      {loc.evidenceUrl && (
+                      {loc.evidenceUrl && /^https?:\/\//i.test(loc.evidenceUrl) && (
                         <a
                           href={loc.evidenceUrl}
                           target="_blank"
@@ -2394,22 +2890,240 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
                   </div>
                 ))}
               </div>
+              )}
             </>
           ) : (
             <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 text-xs text-slate-600 dark:text-slate-300 space-y-1">
               <div className="font-medium text-slate-800 dark:text-slate-200">
-                No public location disclosed across open profiles for @{result.target}
+                Location sharing is off or private across active profiles for @{result.target}
               </div>
               <p className="text-slate-500 dark:text-slate-400">
-                Checked Instagram public profile metadata, GitHub/Mastodon/Steam/Keybase/Linktree APIs, and Google Search Grounding. Private accounts or profiles without a public city/bio tag do not expose location coordinates via lawful passive OSINT.
+                FindMe locates an active account whenever public location sharing is turned on (profile city/hometown, bio pin, business address, or tagged post check-ins). Accounts with location set to private do not broadcast device GPS publicly.
               </p>
             </div>
           )}
         </section>
       )}
 
+      {/* TARGET CAMERA & SATELLITE OVERWATCH (AUTO-ARMED ON COORDINATE RESOLUTION) */}
+      {showNetworkBlock && (() => {
+        const activeOverwatch = liveOverwatch ?? result.geoOverwatch ?? null;
+        if (!activeOverwatch) return null;
+
+        const overwatchMarkers: OpenSourceMapMarker[] = [
+          {
+            id: 'dossier-ow-target',
+            title: activeOverwatch.anchorLabel,
+            subtitle: `${activeOverwatch.anchorLat.toFixed(4)}, ${activeOverwatch.anchorLng.toFixed(4)} (${activeOverwatch.anchorSource})`,
+            kind: 'ip',
+            lat: activeOverwatch.anchorLat,
+            lng: activeOverwatch.anchorLng,
+          },
+          ...activeOverwatch.cameras
+            .filter((c) => c.cameraType !== 'public_stream')
+            .slice(0, 12)
+            .map((cam) => ({
+              id: `dossier-ow-cam-${cam.id}`,
+              title: cam.title,
+              subtitle: `${cam.distanceKm.toFixed(2)} km · ${cam.operator || cam.source}`,
+              kind: 'camera' as const,
+              lat: cam.lat,
+              lng: cam.lng,
+            })),
+          ...activeOverwatch.satellites.slice(0, 6).map((sat) => ({
+            id: `dossier-ow-sat-${sat.noradId}`,
+            title: `${sat.name} (${sat.elevationDeg.toFixed(1)} deg elev)`,
+            subtitle: `${sat.groundRangeKm.toFixed(0)} km ground range · ${sat.altitudeKm.toFixed(0)} km alt`,
+            kind: 'satellite' as const,
+            lat: sat.lat,
+            lng: sat.lng,
+          })),
+        ];
+
+        const physicalCameras = activeOverwatch.cameras.filter((c) => c.cameraType !== 'public_stream');
+        const portalCameras = activeOverwatch.cameras.filter((c) => c.cameraType === 'public_stream');
+        const overheadSatellites = activeOverwatch.satellites.filter(
+          (s) => s.overheadStatus === 'directly_overhead' || s.overheadStatus === 'in_horizon'
+        );
+
+        return (
+          <section
+            id="geo-overwatch"
+            className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-5 space-y-4"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <Satellite className="w-4 h-4 text-violet-600 dark:text-violet-400" />
+                  <span>Target Camera &amp; Satellite Overwatch</span>
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Automatic public sensor &amp; live orbital SGP4 pass check around locked coordinates ({activeOverwatch.anchorLabel}, {activeOverwatch.radiusKm} km perimeter)
+                </p>
+              </div>
+              {onOpenOverwatch && (
+                <button
+                  type="button"
+                  onClick={onOpenOverwatch}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-blue-600 text-white text-xs font-semibold hover:bg-slate-800 dark:hover:bg-blue-700 transition-colors shrink-0"
+                >
+                  <Video className="w-3.5 h-3.5" />
+                  <span>Open Live Overwatch Monitor</span>
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40">
+                <div className="text-slate-500 dark:text-slate-400">Locked Coordinates</div>
+                <div className="mt-1 font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                  {activeOverwatch.anchorLat.toFixed(4)}, {activeOverwatch.anchorLng.toFixed(4)}
+                </div>
+              </div>
+              <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40">
+                <div className="text-slate-500 dark:text-slate-400">Nearby Public Cameras</div>
+                <div className="mt-1 text-base font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                  {physicalCameras.length}
+                </div>
+              </div>
+              <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40">
+                <div className="text-slate-500 dark:text-slate-400">Satellites In Horizon</div>
+                <div className="mt-1 text-base font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                  {overheadSatellites.length}
+                </div>
+              </div>
+              <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40">
+                <div className="text-slate-500 dark:text-slate-400">City Traffic Portals</div>
+                <div className="mt-1 text-base font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                  {portalCameras.length}
+                </div>
+              </div>
+            </div>
+
+            {overwatchMarkers.length > 0 && (
+              <OpenSourceMap
+                markers={overwatchMarkers}
+                zoom={12}
+                heightClass="h-64"
+                isDark={isDark}
+                caption={`Overwatch Perimeter (${activeOverwatch.radiusKm} km) · ${physicalCameras.length} Public Cameras · ${overheadSatellites.length} Overhead Satellites`}
+              />
+            )}
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/30 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  <span className="flex items-center gap-1.5">
+                    <Camera className="w-3.5 h-3.5 text-red-500" />
+                    <span>Closest Public Cameras &amp; Portals</span>
+                  </span>
+                  <span className="font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                    {activeOverwatch.cameras.length} found
+                  </span>
+                </div>
+                {activeOverwatch.cameras.length === 0 ? (
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    No indexed OSM cameras inside {activeOverwatch.radiusKm} km. Open Live Overwatch Monitor to widen radius up to 25 km or inspect Street View.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-slate-200 dark:divide-slate-800">
+                    {activeOverwatch.cameras.slice(0, 4).map((cam) => (
+                      <div key={cam.id} className="py-2 flex items-center justify-between gap-2 text-xs">
+                        <div className="min-w-0">
+                          <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                            {cam.title}
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums truncate">
+                            {cam.cameraType === 'public_stream' ? 'Municipal Portal' : `${cam.distanceKm.toFixed(2)} km`}
+                            {cam.operator ? ` · ${cam.operator}` : ''}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {cam.streetViewUrl && (
+                            <a
+                              href={cam.streetViewUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                            >
+                              Street View
+                            </a>
+                          )}
+                          {(cam.streamOrSourceUrl || cam.mapUrl) && (
+                            <a
+                              href={cam.streamOrSourceUrl || cam.mapUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                            >
+                              {cam.streamOrSourceUrl ? 'Feed' : 'Map'}
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/30 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  <span className="flex items-center gap-1.5">
+                    <Satellite className="w-3.5 h-3.5 text-violet-500" />
+                    <span>Overhead &amp; Approaching Satellites (SGP4)</span>
+                  </span>
+                  <span className="font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                    {activeOverwatch.satellites.length} tracked
+                  </span>
+                </div>
+                {activeOverwatch.satellites.length === 0 ? (
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    No orbital telemetry returned in this pass. Use Live Overwatch Monitor to retry live CelesTrak ephemeris.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-slate-200 dark:divide-slate-800">
+                    {activeOverwatch.satellites.slice(0, 4).map((sat) => (
+                      <div key={sat.noradId} className="py-2 flex items-center justify-between gap-2 text-xs">
+                        <div className="min-w-0">
+                          <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                            {sat.name}
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums truncate">
+                            NORAD {sat.noradId} · Alt {sat.altitudeKm.toFixed(0)} km · Range {sat.groundRangeKm.toFixed(0)} km
+                          </div>
+                        </div>
+                        <div className="text-right shrink-0 font-mono tabular-nums">
+                          <div
+                            className={`text-[11px] font-semibold ${
+                              sat.overheadStatus === 'directly_overhead'
+                                ? 'text-violet-600 dark:text-violet-400'
+                                : sat.overheadStatus === 'in_horizon'
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : 'text-slate-500 dark:text-slate-400'
+                            }`}
+                          >
+                            {sat.elevationDeg.toFixed(1)} deg elev
+                          </div>
+                          <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                            {sat.overheadStatus === 'directly_overhead'
+                              ? 'Directly Overhead'
+                              : sat.overheadStatus === 'in_horizon'
+                                ? 'In Horizon'
+                                : 'Approaching'}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </section>
+        );
+      })()}
+
       {/* MATCHING WEBSITES FOR THIS NAME */}
-      {(showUserSocial || showDomainIp) && result.discoveredSites && result.discoveredSites.length > 0 && (
+      {(showAccountsBlock || showNetworkBlock) && result.discoveredSites && result.discoveredSites.length > 0 && (
         <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 overflow-hidden">
           <div className="p-5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
             <div>
@@ -2459,224 +3173,415 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
         </section>
       )}
 
-      {/* SOCIAL, GAMING & DEVELOPER ACCOUNTS (CHECKUSERNAME.IO) */}
-      {showUserSocial && result.usernameChecks && result.usernameChecks.length > 0 && (
+      {/* VERIFIED IN-APP SOCIAL, CREATOR & DEVELOPER PROFILES */}
+      {showAccountsBlock && result.usernameChecks && result.usernameChecks.length > 0 && (
         <section id="verified-footprint" className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 overflow-hidden">
-          <div className="p-5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Social Media, Gaming &amp; Online Accounts ({foundAccounts.length} verified)
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Powered by{' '}
-                <a
-                  href={`https://checkusername.io/social-name-checker?username=${encodeURIComponent(result.target.replace(/^@+/, ''))}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-blue-600 dark:text-blue-400 hover:underline font-medium"
-                >
-                  CheckUsername.io
-                </a>{' '}
-                across {result.usernameChecks.length} platforms + live gaming &amp; developer checks
-              </p>
-            </div>
+          <div className="p-5 border-b border-slate-200 dark:border-slate-800 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  Verified Social, Creator &amp; Developer Profiles ({foundAccounts.length})
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                  Resolved directly inside FindMe across {result.usernameChecks.length} platform APIs, cryptographic proofs &amp; verified web search
+                </p>
+              </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-950/70">
-                {(['all', 'Social', 'Gaming', 'Developer'] as const).map((cat) => (
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-950/70">
+                  {(['all', 'Social', 'Developer', 'Gaming'] as const).map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setAccountFilter(cat)}
+                      className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                        accountFilter === cat
+                          ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      {cat === 'all' ? 'All' : cat}
+                    </button>
+                  ))}
+                </div>
+
+                {uncorrelatedAccounts.length > 0 && (
                   <button
-                    key={cat}
-                    onClick={() => setAccountFilter(cat)}
-                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
-                      accountFilter === cat
-                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    type="button"
+                    onClick={() => setShowUncorrelatedAccounts((v) => !v)}
+                    className={`px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                      showUncorrelatedAccounts
+                        ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
                     }`}
                   >
-                    {cat === 'all' ? 'All' : cat}
+                    {showUncorrelatedAccounts
+                      ? `Hide Isolated (${uncorrelatedAccounts.length})`
+                      : `Isolated Uncorrelated (${uncorrelatedAccounts.length})`}
                   </button>
-                ))}
-              </div>
+                )}
 
-              <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-950/70">
-                <button
-                  onClick={() => setStatusFilter('found')}
-                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
-                    statusFilter === 'found'
-                      ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                  }`}
-                >
-                  Found ({foundAccounts.length})
-                </button>
-                <button
-                  onClick={() => setStatusFilter('check_link')}
-                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
-                    statusFilter === 'check_link'
-                      ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                  }`}
-                >
-                  Check Links ({checkLinkAccounts.length})
-                </button>
-                <button
-                  onClick={() => setStatusFilter('all')}
-                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
-                    statusFilter === 'all'
-                      ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                  }`}
-                >
-                  All ({result.usernameChecks.length})
-                </button>
+                {unmatchedAccounts.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowUnmatchedAccounts((v) => !v)}
+                    className={`px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                      showUnmatchedAccounts
+                        ? 'border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-300'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {showUnmatchedAccounts
+                      ? `Verified Only (${foundAccounts.length})`
+                      : `Show Unmatched (${unmatchedAccounts.length})`}
+                  </button>
+                )}
               </div>
+            </div>
+
+            {result.entityDisambiguation &&
+              (result.entityDisambiguation.activeConstraints.length > 0 ||
+                result.entityDisambiguation.uncorrelatedCount > 0) && (
+                <div className="rounded-lg border border-blue-500/25 bg-blue-500/5 px-3.5 py-2.5 flex flex-wrap items-start justify-between gap-2 text-xs">
+                  <div className="flex items-start gap-2 min-w-0">
+                    <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <div className="font-semibold text-slate-800 dark:text-slate-100">
+                        Entity Disambiguation Lock Active · Target: {result.entityDisambiguation.targetPersona}
+                      </div>
+                      <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                        {result.entityDisambiguation.summary}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+            <div className="relative max-w-md">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={profileSearchQuery}
+                onChange={(e) => setProfileSearchQuery(e.target.value)}
+                placeholder="Filter resolved profiles by platform, handle, or bio..."
+                className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+              />
             </div>
           </div>
 
           {filteredAccounts.length === 0 ? (
-            <div className="p-6 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500 dark:text-slate-400">
+            <div className="p-6 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center justify-between gap-3">
               <span>
-                No accounts in this view. Try &ldquo;Check Links&rdquo; for Instagram, X, TikTok &amp; Facebook, or switch to &ldquo;All&rdquo;.
+                {uncorrelatedAccounts.length > 0 && !showUncorrelatedAccounts
+                  ? `No target-corroborated profiles matched your active filter (${uncorrelatedAccounts.length} unrelated third-party account(s) sharing this handle were isolated).`
+                  : 'No verified profiles matched this filter.'}
               </span>
-              {statusFilter === 'found' && checkLinkAccounts.length > 0 && (
-                <button
-                  onClick={() => setStatusFilter('check_link')}
-                  className="px-3 py-1.5 rounded-lg bg-blue-600 text-white font-semibold hover:bg-blue-700"
-                >
-                  Open {checkLinkAccounts.length} Check Links
-                </button>
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {uncorrelatedAccounts.length > 0 && !showUncorrelatedAccounts && (
+                  <button
+                    type="button"
+                    onClick={() => setShowUncorrelatedAccounts(true)}
+                    className="px-3 py-1.5 rounded-lg border border-amber-500/40 text-amber-700 dark:text-amber-300 font-medium hover:bg-amber-500/10"
+                  >
+                    Inspect Isolated ({uncorrelatedAccounts.length})
+                  </button>
+                )}
+                {(profileSearchQuery || accountFilter !== 'all') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProfileSearchQuery('');
+                      setAccountFilter('all');
+                    }}
+                    className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-medium hover:bg-slate-50 dark:hover:bg-slate-800"
+                  >
+                    Reset Filters
+                  </button>
+                )}
+              </div>
             </div>
           ) : (
-            <div className="divide-y divide-slate-200 dark:divide-slate-800">
-              {filteredAccounts.map((item, idx) => (
-                <div
-                  key={`${item.platform}-${idx}`}
-                  className="p-4 flex flex-wrap items-center justify-between gap-4"
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    {item.avatarUrl ? (
-                      <img
-                        src={item.avatarUrl}
-                        alt={item.platform}
-                        referrerPolicy="no-referrer"
-                        className="w-9 h-9 rounded-lg object-cover border border-slate-200 dark:border-slate-700 shrink-0"
-                      />
-                    ) : (
-                      <div className="w-9 h-9 rounded-lg bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-xs font-semibold text-slate-600 dark:text-slate-300 shrink-0">
-                        {item.platform.slice(0, 2).toUpperCase()}
-                      </div>
-                    )}
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
-                        <span>{item.platform}</span>
-                        <span className="text-xs font-normal text-slate-500 dark:text-slate-400">
-                          · {item.category}
-                        </span>
-                      </div>
-                      <div className="text-xs text-slate-500 dark:text-slate-400 truncate max-w-md">
-                        {item.status === 'found'
-                          ? item.summary ?? 'Account exists'
-                          : item.status === 'check_link'
-                            ? item.summary ?? 'Direct CheckUsername.io link'
-                            : item.status === 'not_found'
-                              ? item.summary ?? 'No account with this name'
-                              : 'Could not check right now'}
-                      </div>
-                    </div>
-                  </div>
+            <div className="p-5 grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {filteredAccounts.map((item, idx) => {
+                const isFound = item.status === 'found';
+                const safeUrl = /^https?:\/\//i.test(item.url) ? item.url : '';
+                const avatarKey = `${item.platform}-${item.url}-${idx}`;
+                const hasAvatar = Boolean(item.avatarUrl && /^https?:\/\//i.test(item.avatarUrl) && !failedAvatars[avatarKey]);
+                const metaEntries = Object.entries(item.metadata ?? {}).filter(
+                  ([k, v]) => k !== 'Bio' && k !== 'Handle' && k !== 'Name' && String(v).trim().length > 0
+                );
+                const websiteMeta = typeof item.metadata?.Website === 'string' ? item.metadata.Website : '';
+                let pivotWebsiteHost = '';
+                if (websiteMeta) {
+                  try {
+                    pivotWebsiteHost = new URL(
+                      /^https?:\/\//i.test(websiteMeta) ? websiteMeta : `https://${websiteMeta}`
+                    ).hostname.replace(/^www\./i, '');
+                  } catch {
+                    pivotWebsiteHost = '';
+                  }
+                }
 
-                  <div className="flex items-center gap-3 shrink-0">
-                    <span
-                      className={`inline-flex items-center gap-1 text-xs font-medium ${
-                        item.status === 'found'
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : item.status === 'check_link'
-                            ? 'text-blue-600 dark:text-blue-400'
-                            : 'text-slate-400 dark:text-slate-500'
-                      }`}
-                    >
-                      {item.status === 'found' ? (
-                        <>
-                          <CheckCircle2 className="w-4 h-4" /> Found
-                        </>
-                      ) : item.status === 'check_link' ? (
-                        <>
-                          <ArrowUpRight className="w-4 h-4" /> Quick Link
-                        </>
-                      ) : (
-                        <>
-                          <XCircle className="w-4 h-4" /> Not Found
-                        </>
-                      )}
-                    </span>
-
-                    {(item.status === 'found' || item.status === 'check_link') && item.url && (
-                      <>
-                        <a
-                          href={item.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
-                        >
-                          <span>{item.status === 'found' ? 'Visit' : 'Check Profile'}</span>
-                          <ArrowUpRight className="w-3.5 h-3.5" />
-                        </a>
-                        {renderSaveButton(item.url, 'entity', `${item.platform} Profile`)}
-                      </>
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {/* Collapsible Secondary CheckUsername Probes (Prevents 50+ Links Overload) */}
-          {checkLinkAccounts.length > 0 && (
-            <details className="border-t border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/30 group">
-              <summary className="p-4 cursor-pointer text-xs font-semibold text-slate-700 dark:text-slate-300 flex items-center justify-between hover:bg-slate-100/50 dark:hover:bg-slate-800/50 transition-colors">
-                <span className="flex items-center gap-2">
-                  <Search className="w-3.5 h-3.5 text-slate-400" />
-                  <span>Explore {checkLinkAccounts.length} Secondary Search Probes (CheckUsername.io)</span>
-                </span>
-                <span className="text-[11px] font-mono text-blue-600 dark:text-blue-400 group-open:hidden">
-                  Expand Links ({checkLinkAccounts.length}) ▾
-                </span>
-              </summary>
-              <div className="p-4 pt-1 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 text-xs">
-                {checkLinkAccounts.map((item, idx) => (
-                  <a
-                    key={`probe-${item.platform}-${idx}`}
-                    href={item.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-blue-500/50 flex items-center justify-between gap-1 text-slate-800 dark:text-slate-200 transition-colors"
+                return (
+                  <div
+                    key={`${item.platform}-${item.handle || item.url}-${idx}`}
+                    className={`rounded-xl border p-4 flex flex-col justify-between gap-3 transition-colors ${
+                      isFound
+                        ? 'border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/40'
+                        : 'border-slate-200/70 dark:border-slate-800/60 bg-slate-50/20 dark:bg-slate-950/20 opacity-80'
+                    }`}
                   >
-                    <span className="truncate font-medium">{item.platform}</span>
-                    <ArrowUpRight className="w-3 h-3 text-slate-400 shrink-0" />
-                  </a>
-                ))}
-              </div>
-            </details>
+                    <div className="space-y-2.5">
+                      {/* Header: Avatar + Identity + Inline Actions */}
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-start gap-3 min-w-0">
+                          {hasAvatar ? (
+                            <img
+                              src={item.avatarUrl}
+                              alt={`${item.displayName || item.platform} avatar`}
+                              referrerPolicy="no-referrer"
+                              onError={() => setFailedAvatars((prev) => ({...prev, [avatarKey]: true}))}
+                              className="w-11 h-11 rounded-lg object-cover border border-slate-200 dark:border-slate-700 shrink-0 bg-slate-100 dark:bg-slate-800"
+                            />
+                          ) : (
+                            <div className="w-11 h-11 rounded-lg bg-slate-200/70 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center text-xs font-mono font-bold text-slate-700 dark:text-slate-300 shrink-0">
+                              {item.platform.slice(0, 2).toUpperCase()}
+                            </div>
+                          )}
+
+                          <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                  {item.displayName || item.platform}
+                                </span>
+                                {item.handle && (
+                                  <span className="text-xs font-mono text-blue-600 dark:text-blue-400 truncate">
+                                    {item.handle}
+                                  </span>
+                                )}
+                                {isFound && item.matchConfidence === 'corroborated' && (
+                                  <span className="px-1.5 py-0.5 text-[10px] font-medium rounded bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30">
+                                    Target Match
+                                  </span>
+                                )}
+                                {isFound && item.matchConfidence === 'uncorrelated' && (
+                                  <span className="px-1.5 py-0.5 text-[10px] font-medium rounded bg-amber-500/10 text-amber-700 dark:text-amber-300 border border-amber-500/30">
+                                    Uncorrelated Homonym
+                                  </span>
+                                )}
+                              </div>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                                <span className="font-medium text-slate-700 dark:text-slate-300">{item.platform}</span>
+                                <span aria-hidden="true">·</span>
+                                <span>{item.category}</span>
+                                {item.provider && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span>{item.provider}</span>
+                                  </>
+                                )}
+                                <span aria-hidden="true">·</span>
+                                <span
+                                  className={
+                                    isFound
+                                      ? item.matchConfidence === 'uncorrelated'
+                                        ? 'text-amber-600 dark:text-amber-400 font-medium'
+                                        : 'text-emerald-600 dark:text-emerald-400 font-medium'
+                                      : 'text-slate-400 dark:text-slate-500'
+                                  }
+                                >
+                                  {isFound
+                                    ? item.matchConfidence === 'uncorrelated'
+                                      ? 'Isolated (Unverified Match)'
+                                      : 'Verified In-App'
+                                    : item.status === 'rate_limited'
+                                      ? 'Login Wall'
+                                      : 'Not Registered'}
+                                </span>
+                              </div>
+                              {isFound && item.disambiguationNote && (
+                                <div className="mt-1 text-[11px] text-amber-700 dark:text-amber-300">
+                                  {item.disambiguationNote}
+                                </div>
+                              )}
+                          </div>
+                        </div>
+
+                        {safeUrl && (
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {isFound && renderSaveButton(safeUrl, 'entity', `${item.platform} Profile`)}
+                            <a
+                              href={safeUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title={`Open ${item.platform} profile directly`}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md border whitespace-nowrap transition-colors ${
+                                isFound
+                                  ? 'border-blue-500/30 bg-blue-500/10 text-blue-700 dark:text-blue-300 hover:bg-blue-500/20'
+                                  : item.status === 'rate_limited'
+                                    ? 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20'
+                                    : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              <span>Open {item.platform}</span>
+                              <ArrowUpRight className="w-3 h-3" />
+                            </a>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Full In-App Bio / Summary */}
+                      {(item.bio || item.summary) && (
+                        <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed whitespace-pre-line break-words">
+                          {item.bio || item.summary}
+                        </p>
+                      )}
+
+                      {/* Key Metrics & Profile Attributes */}
+                      {isFound && metaEntries.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-1 text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                          {metaEntries.map(([k, v]) => (
+                            <div key={k} className="inline-flex items-center gap-1">
+                              <span className="text-slate-400 dark:text-slate-500">{k}:</span>
+                              <span className="font-semibold text-slate-800 dark:text-slate-200 break-all">
+                                {String(v)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Active Account Public Location Status */}
+                      {isFound && (() => {
+                        const acctLocation =
+                          item.locationLabel ||
+                          (typeof item.metadata?.Location === 'string' ? item.metadata.Location : '');
+                        const hasCoords =
+                          typeof item.latitude === 'number' && typeof item.longitude === 'number';
+                        return acctLocation ? (
+                          <div className="pt-2 border-t border-slate-200/80 dark:border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <div className="min-w-0 flex flex-wrap items-center gap-1.5 text-emerald-700 dark:text-emerald-300">
+                              <MapPin className="w-3.5 h-3.5 shrink-0" />
+                              <span className="font-semibold">{acctLocation}</span>
+                              <span aria-hidden="true" className="text-slate-400">·</span>
+                              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                                {item.locationSource || 'Public Location On'}
+                              </span>
+                              {hasCoords && (
+                                <>
+                                  <span aria-hidden="true" className="text-slate-400">·</span>
+                                  <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                                    {item.latitude!.toFixed(4)}, {item.longitude!.toFixed(4)}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                            {hasCoords && (
+                              <div className="flex items-center gap-2 shrink-0 text-[11px]">
+                                <a
+                                  href="#location-hq"
+                                  className="font-medium text-blue-600 dark:text-blue-400 hover:underline"
+                                >
+                                  View on Map
+                                </a>
+                                <span aria-hidden="true" className="text-slate-400">·</span>
+                                <a
+                                  href={`https://www.openstreetmap.org/?mlat=${encodeURIComponent(String(item.latitude))}&mlon=${encodeURIComponent(String(item.longitude))}#map=16/${encodeURIComponent(String(item.latitude))}/${encodeURIComponent(String(item.longitude))}`}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-0.5 font-medium text-slate-600 dark:text-slate-300 hover:underline"
+                                >
+                                  <span>OSM Map</span>
+                                  <ArrowUpRight className="w-3 h-3" />
+                                </a>
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="pt-2 border-t border-slate-200/80 dark:border-slate-800/80 flex items-center gap-1.5 text-[11px] text-slate-400 dark:text-slate-500">
+                            <MapPin className="w-3 h-3 shrink-0" />
+                            <span>Location sharing private / not publicly disclosed on this account</span>
+                          </div>
+                        );
+                      })()}
+
+                      {/* Recent Public Highlights / Repos / Posts */}
+                      {isFound && item.highlights && item.highlights.length > 0 && (
+                        <div className="pt-2 border-t border-slate-200/80 dark:border-slate-800/80 space-y-1">
+                          <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                            Recent Public Activity
+                          </div>
+                          <ul className="space-y-1 text-xs text-slate-700 dark:text-slate-300">
+                            {item.highlights.map((hl, hIdx) => (
+                              <li key={hIdx} className="flex items-start gap-1.5">
+                                <span className="text-blue-500 mt-0.5 shrink-0">•</span>
+                                <span className="break-words">{hl}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* In-App Pivot Actions (Linked Websites / Cross-Verified Links) */}
+                    {isFound && (pivotWebsiteHost || (item.verifiedLinks && item.verifiedLinks.length > 0)) && (
+                      <div className="pt-2 border-t border-slate-200/80 dark:border-slate-800/80 flex flex-wrap items-center gap-2 text-[11px]">
+                        {pivotWebsiteHost && (
+                          <button
+                            type="button"
+                            onClick={() => onPivot(pivotWebsiteHost, 'domain')}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-blue-500/10 text-blue-700 dark:text-blue-300 hover:bg-blue-500/20 font-medium transition-colors"
+                          >
+                            <Globe className="w-3 h-3" />
+                            <span>Pivot Domain: {pivotWebsiteHost}</span>
+                          </button>
+                        )}
+                        {(item.verifiedLinks ?? []).slice(0, 3).map((linkUrl, lIdx) => {
+                          if (!/^https?:\/\//i.test(linkUrl)) return null;
+                          let label = linkUrl;
+                          try {
+                            label = new URL(linkUrl).hostname.replace(/^www\./i, '');
+                          } catch {
+                            label = linkUrl;
+                          }
+                          return (
+                            <a
+                              key={lIdx}
+                              href={linkUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                            >
+                              <span>{label}</span>
+                              <ArrowUpRight className="w-3 h-3" />
+                            </a>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           )}
         </section>
       )}
 
-      {/* OPEN WEB MENTIONS, DISCUSSIONS & WHOLE-WEB HUNT */}
-      <section id="web-mentions" className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-5 space-y-5">
-        <div className="flex items-center gap-2">
-          <MessageSquare className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-          <div>
-            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              Open Web Mentions, Articles &amp; Reviews
-            </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Live matches across Wikipedia, Bluesky, Hacker News, Stack Overflow &amp; GitHub — plus 1-click hunts across the whole internet
-            </p>
+      {/* VERIFIED OPEN WEB MENTIONS & DISCUSSIONS */}
+      {(showAccountsBlock || showExecutiveBlock) && result.webMentions && result.webMentions.length > 0 && (
+        <section id="web-mentions" className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-5 space-y-4">
+          <div className="flex items-center gap-2">
+            <MessageSquare className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+            <div>
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Verified Open Web Intelligence ({result.webMentions.length})
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Indexed records across Wikipedia, Bluesky, Hacker News, Stack Overflow, GitHub, and Grounded Web Sources
+              </p>
+            </div>
           </div>
-        </div>
 
-        {result.webMentions && result.webMentions.length > 0 && (
           <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
             {result.webMentions.map((m, idx) => (
               <div
@@ -2713,31 +3618,11 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
               </div>
             ))}
           </div>
-        )}
-
-        <div>
-          <div className="text-xs font-medium text-slate-700 dark:text-slate-300 mb-2.5">
-            Search the entire web for &ldquo;{result.target}&rdquo; (Reviews, Social, Gaming &amp; News)
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-            {openWebHunts.map((hunt) => (
-              <a
-                key={hunt.label}
-                href={hunt.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="px-3.5 py-2.5 rounded-lg border border-slate-200 dark:border-slate-800 hover:border-blue-500/60 bg-slate-50/60 dark:bg-slate-950/40 flex items-center justify-between gap-2 text-xs font-medium text-slate-800 dark:text-slate-200 transition-colors"
-              >
-                <span className="truncate">{hunt.label}</span>
-                <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-              </a>
-            ))}
-          </div>
-        </div>
-      </section>
+        </section>
+      )}
 
       {/* EMAIL DETAILS */}
-      {showEmail && result.emailIntel && (
+      {(showAccountsBlock || showNetworkBlock) && result.emailIntel && (
         <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
@@ -2857,7 +3742,7 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
       )}
 
       {/* HASH DETAILS */}
-      {showThreatMeta && result.hashIntel && (
+      {showThreatBlock && result.hashIntel && (
         <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-5 space-y-4">
           <div className="flex items-center gap-2">
             <Hash className="w-4 h-4 text-blue-600 dark:text-blue-400" />
@@ -2901,7 +3786,7 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
       )}
 
       {/* EXPANDABLE TECHNICAL DETAILS */}
-      {showDomainIp && (result.subdomains || result.dns || result.httpSurface) && (
+      {showNetworkBlock && (result.subdomains || result.dns || result.httpSurface) && (
         <div className="space-y-3">
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400 px-1">
             Dig Deeper (Optional Website Technical Details)
@@ -3077,151 +3962,6 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
         </div>
       )}
 
-      {/* External OSINT Tools Accordion */}
-      {matchingExternalTools.length > 0 && (
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 overflow-hidden">
-          <button
-            onClick={() => setShowExternalLinks((v) => !v)}
-            className="w-full px-5 py-4 flex items-center justify-between text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
-          >
-            <div>
-              <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                More OSINT Framework Sites for &ldquo;{result.target}&rdquo; ({matchingExternalTools.length})
-              </div>
-              <div className="text-xs text-slate-500 dark:text-slate-400">
-                One-click links from the OSINT Framework pre-filled with your search
-              </div>
-            </div>
-            {showExternalLinks ? (
-              <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
-            ) : (
-              <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
-            )}
-          </button>
-
-          {showExternalLinks && (
-            <div className="p-5 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                {matchingExternalTools.map((tool) => (
-                  <a
-                    key={tool.id}
-                    href={interpolateToolUrl(
-                      tool,
-                      result.target,
-                      result.detectedType,
-                      result.geoIp?.ip ?? result.emailIntel?.mxIps?.[0]?.ip
-                    )}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 hover:border-blue-500/60 flex items-start justify-between gap-2 transition-colors"
-                  >
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                        {tool.name}
-                      </div>
-                      <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 line-clamp-2">
-                        {tool.description}
-                      </div>
-                    </div>
-                    <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
-                  </a>
-                ))}
-              </div>
-              <button
-                onClick={onOpenToolsTab}
-                className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
-              >
-                Browse all {OSINT_FRAMEWORK_TOOLS.length} OSINT Framework tools →
-              </button>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Lawful Location, Device & IP OSINT Playbook */}
-      <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-5 space-y-4">
-        <div>
-          <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-            Lawful Location, Device &amp; IP OSINT Tools
-          </h3>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            Standard open-source methods to uncover public network locations, camera/device metadata, and visual geolocation clues without unauthorized account access
-          </p>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-          <button
-            type="button"
-            onClick={() => (onOpenHelperTab ? onOpenHelperTab('ipcheck') : onOpenToolsTab())}
-            className="text-left p-4 rounded-lg border border-slate-200 dark:border-slate-800 hover:border-blue-500/60 bg-slate-50/70 dark:bg-slate-950/40 flex items-start gap-3 transition-colors"
-          >
-            <Globe className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
-            <div>
-              <div className="font-semibold text-slate-900 dark:text-slate-100">
-                Built-In IP Checker &amp; Gmail / Email Relay Scanner
-              </div>
-              <div className="mt-1 text-slate-500 dark:text-slate-400">
-                Automatically scan {result.target} using passive OSINT rules to resolve real mail server IPs, SPF netblocks, ASN, and Google Map coordinates.
-              </div>
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => (onOpenHelperTab ? onOpenHelperTab('headers') : onOpenToolsTab())}
-            className="text-left p-4 rounded-lg border border-slate-200 dark:border-slate-800 hover:border-blue-500/60 bg-slate-50/70 dark:bg-slate-950/40 flex items-start gap-3 transition-colors"
-          >
-            <MailSearch className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
-            <div>
-              <div className="font-semibold text-slate-900 dark:text-slate-100">
-                Email Header Relay &amp; Originating IP Tracer
-              </div>
-              <div className="mt-1 text-slate-500 dark:text-slate-400">
-                Paste raw Gmail/SMTP headers or load an .eml file to scan every hop IP, detect Google relays, and plot all hops on Google Maps.
-              </div>
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => (onOpenHelperTab ? onOpenHelperTab('exif') : onOpenToolsTab())}
-            className="text-left p-4 rounded-lg border border-slate-200 dark:border-slate-800 hover:border-blue-500/60 bg-slate-50/70 dark:bg-slate-950/40 flex items-start gap-3 transition-colors"
-          >
-            <FileImage className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
-            <div>
-              <div className="font-semibold text-slate-900 dark:text-slate-100">
-                Photo EXIF &amp; Device Metadata Inspector
-              </div>
-              <div className="mt-1 text-slate-500 dark:text-slate-400">
-                Inspect unstripped camera/phone make &amp; model, OS software tags, and embedded GPS coordinates on Google Maps.
-              </div>
-            </div>
-          </button>
-
-          <a
-            href={`https://www.shodan.io/search?query=${encodeURIComponent(
-              result.geoIp?.ip || result.emailIntel?.mxIps?.[0]?.ip || result.target
-            )}`}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 hover:border-blue-500/60 bg-slate-50/70 dark:bg-slate-950/40 flex items-start justify-between gap-3 transition-colors"
-          >
-            <div className="flex items-start gap-3">
-              <Cpu className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-              <div>
-                <div className="font-semibold text-slate-900 dark:text-slate-100">
-                  Shodan Public Device &amp; Service Banners
-                </div>
-                <div className="mt-1 text-slate-500 dark:text-slate-400">
-                  Check publicly indexed routers, mail servers, OS banners, and open ports tied to{' '}
-                  {result.geoIp?.ip || result.emailIntel?.mxIps?.[0]?.ip || result.target}.
-                </div>
-              </div>
-            </div>
-            <ArrowUpRight className="w-4 h-4 text-slate-400 shrink-0" />
-          </a>
-        </div>
-      </section>
     </div>
   );
 };

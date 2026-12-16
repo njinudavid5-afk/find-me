@@ -1,0 +1,86 @@
+# FINDME × GODSEYE — COMPLETE MAP INTEGRATION
+
+I have an existing FINDME mapping application and the source code of the Godseye GitHub repository.
+
+Your task is to integrate Godseye's existing mapping capabilities and compatible public-data services into FINDME.
+
+## 1. SOURCE CODE
+- Inspect all supplied source files before modifying anything.
+- Understand the original architecture.
+- Preserve the existing frontend, backend, dependencies, and folder structure wherever possible.
+- Identify missing files and dependencies.
+- Do not replace working code with mock implementations.
+
+## 2. MAP INTEGRATION
+Integrate the existing Godseye mapping system into FINDME.
+
+The map must support:
+- Interactive geographic map.
+- Zooming and panning.
+- Multiple selectable map layers.
+- Geographic coordinates.
+- Live data refresh.
+- Search and filtering.
+- Individual data-source status indicators.
+- Layer visibility controls.
+- Responsive desktop and mobile layouts.
+
+## 3. PUBLIC DATA INTEGRATIONS
+Connect and test the integrations available in the repository:
+- OpenSky Network: aircraft data.
+- ADS-B.lol: aircraft data.
+- CelesTrak: satellite orbital information.
+- USGS: earthquake information.
+- NASA EONET: environmental events.
+- NOAA: weather and aviation information.
+- Open-Meteo: weather information.
+- Wikidata: public geospatial datasets.
+- Public traffic and geospatial datasets.
+- Publicly accessible municipal camera feeds where legally available.
+
+Use the actual endpoints and handlers implemented in the supplied repository. Do not invent API responses, endpoints, or credentials. Clearly document any access limits or required credentials.
+
+## 4. LOCATION SERVICES
+Implement:
+- User-authorized device GPS location.
+- Browser geolocation.
+- Manual coordinate entry.
+- User-controlled location sharing.
+- Location accuracy indicators.
+- Clear location-permission controls.
+
+Do not attempt to obtain another person's private GPS location or social-media live-sharing data without their explicit authorization.
+
+## 5. BACKEND
+Integrate the existing server routes and dispatcher.
+
+Ensure:
+- Correct API routing.
+- Proper error handling.
+- API request timeouts.
+- Rate-limit handling.
+- Environment-variable configuration.
+- Secure credential storage.
+- No private API keys exposed in frontend code.
+
+## 6. TESTING
+Run the actual application and verify:
+1. The map loads.
+2. Map tiles render.
+3. Geographic coordinates display correctly.
+4. Public data sources return valid responses.
+5. Map layers can be enabled and disabled.
+6. Data refresh works.
+7. Backend routes respond correctly.
+8. Missing API credentials produce understandable warnings.
+9. Mobile and desktop layouts work.
+10. Existing FINDME features remain functional.
+
+Do not claim a test passed unless it was actually executed. Report failed tests and unresolved issues accurately.
+
+## 7. FINAL DELIVERABLE
+Deliver a working FINDME application with the integrated Godseye mapping system.
+
+Do not produce merely a design, prototype, screenshot, or documentation report.
+
+First inspect the supplied source code, identify integration requirements, and then implement the integration. If files are missing, identify them instead of fabricating replacements.

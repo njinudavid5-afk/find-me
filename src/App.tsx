@@ -7,6 +7,7 @@ import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   AlertTriangle,
   ArrowUpRight,
+  Bell,
   Bookmark,
   Building2,
   Camera,
@@ -25,11 +26,13 @@ import {
   Menu,
   Moon,
   Phone,
+  Satellite,
   Scale,
   Scan,
   Search,
   Share2,
   Shield,
+  ShieldAlert,
   Sparkles,
   Sun,
   Trash2,
@@ -38,13 +41,17 @@ import {
   X,
 } from 'lucide-react';
 import {BurnerAuthScreen} from './components/BurnerAuthScreen';
+import {DigitalRescuePanel} from './components/DigitalRescuePanel';
 import {DossiersView} from './components/DossiersView';
 import {EntityGraphView} from './components/EntityGraphView';
 import {FrameworkMatrixView} from './components/FrameworkMatrixView';
+import {GeoSentinelView} from './components/GeoSentinelView';
 import {GlobalIntelView} from './components/GlobalIntelView';
 import type {LabHelperTab} from './components/LabView';
-import {OsintGoogleMap, type OsintMapMarker} from './components/OsintGoogleMap';
+import {OpenGeoMapView} from './components/OpenGeoMapView';
+import {OpenSourceMap, type OpenSourceMapMarker} from './components/OpenSourceMap';
 import {ProfilerView} from './components/ProfilerView';
+import {ThreatIntelView} from './components/ThreatIntelView';
 import {detectTargetTypeClient} from './data/osintFramework';
 import type {
   CustomGraphLink,
@@ -53,12 +60,14 @@ import type {
   FaceWebMatch,
   FileAnalysisResult,
   FrameworkCheckStatus,
+  GeoOverwatchReport,
   HeaderTraceResponse,
   IntelligenceDossier,
   InvestigationResult,
   MyIpTelemetry,
   PinnedObservable,
   ProfilerCategory,
+  SearchTargetHints,
   TargetType,
   WorkspaceView,
 } from './types/osint';
@@ -254,17 +263,26 @@ export default function App() {
   const [toolsSection, setToolsSection] = useState<'directory' | 'helpers'>('directory');
   const [helperTab, setHelperTab] = useState<LabHelperTab>('ipcheck');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
-  const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
 
   const [targetInput, setTargetInput] = useState('');
   const [selectedType, setSelectedType] = useState<'auto' | TargetType>('auto');
   const [showAdvancedParams, setShowAdvancedParams] = useState(false);
   const [advTargetName, setAdvTargetName] = useState('');
+  const [advIpAddress, setAdvIpAddress] = useState('');
+  const [advMetaUsernames, setAdvMetaUsernames] = useState('');
   const [advPreferredSite, setAdvPreferredSite] = useState('');
   const [advLocationHint, setAdvLocationHint] = useState('');
+  const [advFacePhoto, setAdvFacePhoto] = useState<{
+    fileName: string;
+    mimeType: string;
+    dataBase64: string;
+    previewUrl: string;
+  } | null>(null);
+  const advFaceInputRef = useRef<HTMLInputElement | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<InvestigationResult | null>(null);
+  const [overwatchReport, setOverwatchReport] = useState<GeoOverwatchReport | null>(null);
   const [resultsHistory, setResultsHistory] = useState<InvestigationResult[]>([]);
 
   const [dossiers, setDossiers] = useState<IntelligenceDossier[]>(() => [createDefaultDossier()]);
@@ -307,12 +325,6 @@ export default function App() {
       );
       return [trace, ...filtered].slice(0, 15);
     });
-  }, []);
-
-  useEffect(() => {
-    const onQuotaExceeded = () => setGmpQuotaExceeded(true);
-    window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
-    return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
   }, []);
 
   useEffect(() => {
@@ -444,21 +456,33 @@ export default function App() {
     }
   }, [authSession]);
 
+  // 24/7 Automatic Authorized Client Network IP Telemetry on session start or OpenMap entry
+  useEffect(() => {
+    if (!authSession) return;
+    if (!myIpTelemetry && !loadingMyIp) {
+      void handleCheckMyIp();
+    }
+  }, [authSession, activeView, myIpTelemetry, loadingMyIp, handleCheckMyIp]);
+
   const runInvestigation = useCallback(
-    async (target: string, explicitType?: TargetType) => {
+    async (target: string, explicitType?: TargetType, hints?: SearchTargetHints) => {
       if (!authSession) return;
       const clean = target.trim();
-      if (!clean) return;
-      setTargetInput(clean);
+      const hasRichHints = Boolean(
+        hints?.facePhoto?.dataBase64 || hints?.targetName?.trim() || hints?.ipAddress?.trim()
+      );
+      if (!clean && !hasRichHints) return;
+      if (clean) setTargetInput(clean);
       if (explicitType) setSelectedType(explicitType);
       setLoading(true);
       setError(null);
       setActiveView('profiler');
 
-      const effectiveType = explicitType ?? detectTargetTypeClient(clean);
+      const effectiveTarget = clean || hints?.targetName?.trim() || hints?.ipAddress?.trim() || '';
+      const effectiveType = explicitType ?? (effectiveTarget ? detectTargetTypeClient(effectiveTarget) : 'username');
       let correlatedIps: string[] = [];
-      if (effectiveType === 'mac') {
-        const macHex = clean.toLowerCase().replace(/[^0-9a-f]/g, '');
+      if (effectiveType === 'mac' && effectiveTarget) {
+        const macHex = effectiveTarget.toLowerCase().replace(/[^0-9a-f]/g, '');
         correlatedIps = Array.from(
           new Set(
             uploadedFilesRef.current
@@ -478,6 +502,26 @@ export default function App() {
         }
       }
 
+      const cleanHints: SearchTargetHints | undefined =
+        hints &&
+        (hints.targetName ||
+          hints.preferredSite ||
+          hints.locationHint ||
+          hints.ipAddress ||
+          (hints.metaUsernames && hints.metaUsernames.length > 0) ||
+          hints.facePhoto ||
+          hints.autoPilot !== undefined)
+          ? {
+              ...(hints.targetName?.trim() ? {targetName: hints.targetName.trim()} : {}),
+              ...(hints.preferredSite?.trim() ? {preferredSite: hints.preferredSite.trim()} : {}),
+              ...(hints.locationHint?.trim() ? {locationHint: hints.locationHint.trim()} : {}),
+              ...(hints.ipAddress?.trim() ? {ipAddress: hints.ipAddress.trim()} : {}),
+              ...(hints.metaUsernames?.length ? {metaUsernames: hints.metaUsernames} : {}),
+              ...(hints.facePhoto ? {facePhoto: hints.facePhoto} : {}),
+              ...(hints.autoPilot !== undefined ? {autoPilot: hints.autoPilot} : {}),
+            }
+          : undefined;
+
       try {
         const res = await fetch('/api/osint/investigate', {
           method: 'POST',
@@ -489,6 +533,7 @@ export default function App() {
             target: clean,
             ...(explicitType ? {type: explicitType} : {}),
             ...(correlatedIps.length > 0 ? {correlatedIps} : {}),
+            ...(cleanHints ? {hints: cleanHints} : {}),
           }),
         });
         const raw = (await res.json()) as {
@@ -508,6 +553,10 @@ export default function App() {
           authSession.transportKeyBase64
         );
         setResult(data);
+        setOverwatchReport(data.geoOverwatch ?? null);
+        if (!clean && data.target) {
+          setTargetInput(data.target);
+        }
         setResultsHistory((prev) => {
           const key = `${data.detectedType}:${data.target.toLowerCase()}`;
           return [
@@ -546,21 +595,60 @@ export default function App() {
     [authSession, updateActiveDossier, handleCheckMyIp, myIpTelemetry, loadingMyIp]
   );
 
+  const handleSelectAdvFacePhoto = async (file: File) => {
+    if (!file.type.startsWith('image/')) {
+      setError('Integrated Face Search accepts image files (JPG, PNG, WebP).');
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      setError('Face photo must be under 10 MB.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!dataUrl) return;
+      const previewUrl = URL.createObjectURL(file);
+      setAdvFacePhoto((prev) => {
+        if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+        return {
+          fileName: file.name,
+          mimeType: file.type || 'image/jpeg',
+          dataBase64: dataUrl,
+          previewUrl,
+        };
+      });
+    };
+    reader.readAsDataURL(file);
+  };
+
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    let query = targetInput.trim();
-    if (advTargetName.trim()) {
-      query = `${advTargetName.trim()} ${query}`.trim();
-    }
+    const baseQuery = targetInput.trim() || advTargetName.trim() || advIpAddress.trim();
+    if (!baseQuery && !advFacePhoto) return;
+    const hints: SearchTargetHints = {
+      autoPilot: selectedType === 'auto',
+    };
+    if (advTargetName.trim()) hints.targetName = advTargetName.trim();
+    if (advIpAddress.trim()) hints.ipAddress = advIpAddress.trim();
     if (advPreferredSite.trim()) {
-      const siteClean = advPreferredSite.trim().replace(/^https?:\/\//, '').replace(/\/$/, '');
-      query = `${query} site:${siteClean}`.trim();
+      hints.preferredSite = advPreferredSite.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
     }
-    if (advLocationHint.trim()) {
-      query = `${query} (${advLocationHint.trim()})`;
+    if (advLocationHint.trim()) hints.locationHint = advLocationHint.trim();
+    if (advMetaUsernames.trim()) {
+      hints.metaUsernames = advMetaUsernames
+        .split(/[\n,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
     }
-    if (!query) return;
-    runInvestigation(query, selectedType === 'auto' ? undefined : selectedType);
+    if (advFacePhoto) {
+      hints.facePhoto = {
+        fileName: advFacePhoto.fileName,
+        mimeType: advFacePhoto.mimeType,
+        dataBase64: advFacePhoto.dataBase64,
+      };
+    }
+    runInvestigation(baseQuery, selectedType === 'auto' ? undefined : selectedType, hints);
   };
 
   const dedupedFileTargets = useMemo(() => {
@@ -1126,8 +1214,18 @@ export default function App() {
     setDossiers([cleanDossier]);
     setActiveDossierId(cleanDossier.id);
     setResult(null);
+    setOverwatchReport(null);
     setResultsHistory([]);
     setTargetInput('');
+    setAdvTargetName('');
+    setAdvIpAddress('');
+    setAdvMetaUsernames('');
+    setAdvPreferredSite('');
+    setAdvLocationHint('');
+    setAdvFacePhoto((prev) => {
+      if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+      return null;
+    });
     setError(null);
     setActiveCategory('overview');
     setActiveView('profiler');
@@ -1178,8 +1276,8 @@ export default function App() {
     });
   };
 
-  const uploadedLocationMarkers = useMemo<OsintMapMarker[]>(() => {
-    const markers: OsintMapMarker[] = [];
+  const uploadedLocationMarkers = useMemo<OpenSourceMapMarker[]>(() => {
+    const markers: OpenSourceMapMarker[] = [];
     for (const file of uploadedFiles) {
       for (const loc of file.locationClues ?? []) {
         if (typeof loc.lat === 'number' && typeof loc.lng === 'number') {
@@ -1209,22 +1307,6 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 flex flex-col">
-      {gmpQuotaExceeded && (
-        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
-          <span>
-            Google Maps Platform quota reached. If you are the app owner, visit{' '}
-            <a
-              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="underline font-semibold text-amber-950 hover:text-amber-800"
-            >
-              maps developer site
-            </a>{' '}
-            for instructions to update your account.
-          </span>
-        </div>
-      )}
       {/* Top Bar: 3 clean zones */}
       <header className="sticky top-0 z-30 h-14 px-4 lg:px-6 bg-white/95 dark:bg-[#0B0F17]/95 backdrop-blur border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-6">
         <div className="flex items-center gap-3 shrink-0">
@@ -1248,14 +1330,18 @@ export default function App() {
           </a>
         </div>
 
-        <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
+        <nav className="hidden md:flex items-center gap-5 text-sm font-medium">
           {(
             [
-              ['profiler', 'Executive Dossier (All-In-One)'],
+              ['profiler', 'Entity Dossier'],
+              ['overwatch', 'Overwatch'],
+              ['threat_intel', 'Threat Feeds'],
               ['graph', 'Nexus Graph'],
               ['global', 'Global Intel'],
               ['dossiers', 'Intel Vault'],
               ['framework', 'OSINT Lab'],
+              ['digital_rescue', 'Digital Rescue & Sentinel'],
+              ['open_map', 'OpenMap & IP Geo'],
             ] as const
           ).map(([id, label]) => (
             <button
@@ -1318,15 +1404,19 @@ export default function App() {
 
               <div className="space-y-1 text-xs">
                 {[
-                  { id: 'fact-sheet', label: 'Executive Fact Sheet', icon: UserCheck },
-                  { id: 'holdings-assets', label: 'Holdings & Net Worth', icon: CreditCard },
-                  { id: 'verified-footprint', label: 'Verified Accounts', icon: Globe },
-                  { id: 'location-hq', label: 'Base Location & Geo', icon: MapPin },
-                  { id: 'threat-telemetry', label: 'Trust & Threat Telemetry', icon: Shield },
+                  { id: 'fact-sheet', label: 'Executive Summary', icon: UserCheck },
+                  { id: 'threat-intel', label: 'Live Threat Feeds & IOCs', icon: ShieldAlert },
+                  { id: 'autonomous-log', label: 'Autonomous Hop Trace', icon: Cpu },
+                  { id: 'oracle-assets', label: 'Assets & Corporate Links', icon: Building2 },
+                  { id: 'nexus-graph', label: 'Entity Relationship Graph', icon: Share2 },
+                  { id: 'verified-footprint', label: 'Verified Accounts & Meta', icon: Globe },
+                  { id: 'activity-watch', label: 'Public Activity Alerts', icon: Bell },
+                  { id: 'location-hq', label: 'Location & Infrastructure', icon: MapPin },
+                  { id: 'geo-overwatch', label: 'Camera & Satellite Watch', icon: Satellite },
+                  { id: 'threat-telemetry', label: 'Risk & Trust Telemetry', icon: Shield },
                   { id: 'verity-facts', label: 'Facts vs Assumptions', icon: Scale },
-                  { id: 'oracle-assets', label: 'Corporate & Asset Links', icon: Building2 },
                   { id: 'chronos-timeline', label: 'Milestone Timeline', icon: Clock },
-                  { id: 'web-mentions', label: 'Open Web Mentions', icon: Search },
+                  { id: 'web-mentions', label: 'Verified Web Intel', icon: Search },
                 ].map((sec) => {
                   const Icon = sec.icon;
                   return (
@@ -1399,11 +1489,15 @@ export default function App() {
           <div className="flex md:hidden items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-x-auto">
             {(
               [
-                ['profiler', 'Executive Dossier'],
+                ['profiler', 'Dossier'],
+                ['overwatch', 'Overwatch'],
+                ['threat_intel', 'Threat Feeds'],
                 ['graph', 'Nexus'],
                 ['global', 'Global'],
-                ['dossiers', 'Intel Vault'],
-                ['framework', 'OSINT Lab'],
+                ['dossiers', 'Vault'],
+                ['framework', 'Lab'],
+                ['digital_rescue', 'Rescue'],
+                ['open_map', 'OpenMap'],
               ] as const
             ).map(([id, label]) => (
               <button
@@ -1459,68 +1553,188 @@ export default function App() {
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-slate-950/70 w-fit">
-                {SEARCH_TYPE_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => setSelectedType(opt.id)}
-                    className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
-                      selectedType === opt.id
-                        ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-xs'
-                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-slate-950/70 w-fit">
+                  {SEARCH_TYPE_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setSelectedType(opt.id)}
+                      className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                        selectedType === opt.id
+                          ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                {selectedType === 'auto' && (
+                  <span className="px-2 py-1 text-[11px] font-mono font-semibold rounded-md border border-blue-500/30 bg-blue-500/10 text-blue-600 dark:text-blue-400 whitespace-nowrap">
+                    Auto-Pilot: Multi-Hop + Threat Feeds
+                  </span>
+                )}
               </div>
               <button
                 type="button"
                 onClick={() => setShowAdvancedParams((s) => !s)}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
               >
-                <span>{showAdvancedParams ? 'Hide Advanced Filters' : '+ Advanced Target Filters (Name, Site, Location)'}</span>
+                <span>
+                  {showAdvancedParams
+                    ? 'Hide Advanced Filters'
+                    : '+ Advanced Filters (IP, Face Photo, Meta Handles, Name, Site)'}
+                </span>
               </button>
             </div>
 
             {showAdvancedParams && (
-              <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-                <div>
-                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Target Real Name / Alias
-                  </label>
-                  <input
-                    type="text"
-                    value={advTargetName}
-                    onChange={(e) => setAdvTargetName(e.target.value)}
-                    placeholder="e.g. Elon Musk, John Doe"
-                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
-                  />
+              <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 space-y-4 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div>
+                    <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Target Real Name / Alias
+                    </label>
+                    <input
+                      type="text"
+                      value={advTargetName}
+                      onChange={(e) => setAdvTargetName(e.target.value)}
+                      placeholder="e.g. Elon Musk, John Doe"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Known IP Address (IPv4 / IPv6)
+                    </label>
+                    <input
+                      type="text"
+                      value={advIpAddress}
+                      onChange={(e) => setAdvIpAddress(e.target.value)}
+                      placeholder="e.g. 1.1.1.1 or 8.8.8.8"
+                      className="w-full px-3 py-2 font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Preferred Site / Domain
+                    </label>
+                    <input
+                      type="text"
+                      value={advPreferredSite}
+                      onChange={(e) => setAdvPreferredSite(e.target.value)}
+                      placeholder="e.g. tiktok.com, whatsapp.com, github.com, x.com"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Location / Context Hint
+                    </label>
+                    <input
+                      type="text"
+                      value={advLocationHint}
+                      onChange={(e) => setAdvLocationHint(e.target.value)}
+                      placeholder="e.g. Austin TX, Founder"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
                 </div>
-                <div>
-                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Preferred Site / Platform
-                  </label>
-                  <input
-                    type="text"
-                    value={advPreferredSite}
-                    onChange={(e) => setAdvPreferredSite(e.target.value)}
-                    placeholder="e.g. instagram.com, github.com, x.com"
-                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
-                  />
-                </div>
-                <div>
-                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Location / Context Hint
-                  </label>
-                  <input
-                    type="text"
-                    value={advLocationHint}
-                    onChange={(e) => setAdvLocationHint(e.target.value)}
-                    placeholder="e.g. Austin TX, Developer, Creator"
-                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
-                  />
+
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-1">
+                  {/* Meta & Social Platform Usernames */}
+                  <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="font-medium text-slate-700 dark:text-slate-300">
+                        Social Platform Usernames &amp; Handles
+                      </label>
+                      <div className="flex flex-wrap gap-1">
+                        {['tiktok:', 'wa:', 'ig:', 'fb:', 'threads:', 'x:', 'github:'].map((prefix) => (
+                          <button
+                            key={prefix}
+                            type="button"
+                            onClick={() =>
+                              setAdvMetaUsernames((prev) =>
+                                prev.trim() ? `${prev.trim()}, ${prefix}` : prefix
+                              )
+                            }
+                            className="px-1.5 py-0.5 text-[10px] font-mono rounded border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            +{prefix}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <input
+                      type="text"
+                      value={advMetaUsernames}
+                      onChange={(e) => setAdvMetaUsernames(e.target.value)}
+                      placeholder="e.g. tiktok:username, wa:+1555..., ig:username, x:handle"
+                      className="w-full px-3 py-2 font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
+                    />
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Comma-separated handles. Bare handles probe TikTok, Instagram, Threads, and Facebook automatically.
+                    </div>
+                  </div>
+
+                  {/* Integrated Face / Photo Search Dropzone */}
+                  <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <label className="font-medium text-slate-700 dark:text-slate-300">
+                        Integrated Face / Profile Photo Search
+                      </label>
+                      {advFacePhoto && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            URL.revokeObjectURL(advFacePhoto.previewUrl);
+                            setAdvFacePhoto(null);
+                          }}
+                          className="text-[11px] text-red-600 dark:text-red-400 hover:underline"
+                        >
+                          Clear photo
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      ref={advFaceInputRef}
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp,image/gif"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) void handleSelectAdvFacePhoto(f);
+                        e.target.value = '';
+                      }}
+                      className="hidden"
+                    />
+                    {advFacePhoto ? (
+                      <div className="flex items-center gap-3 p-2 rounded-lg border border-blue-500/30 bg-blue-500/5">
+                        <img
+                          src={advFacePhoto.previewUrl}
+                          alt={advFacePhoto.fileName}
+                          className="w-12 h-12 rounded-md object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                            {advFacePhoto.fileName}
+                          </div>
+                          <div className="text-[11px] text-blue-600 dark:text-blue-400">
+                            Ready — runs Gemini Vision + profile &amp; web face correlation automatically on Search.
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => advFaceInputRef.current?.click()}
+                        className="w-full py-2.5 px-3 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 hover:border-blue-500 text-slate-600 dark:text-slate-300 flex items-center justify-center gap-2 transition-colors"
+                      >
+                        <Camera className="w-4 h-4 text-blue-500" />
+                        <span>Upload photo or profile avatar to run face match</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
             )}
@@ -1577,10 +1791,10 @@ export default function App() {
 
                 <button
                   type="submit"
-                  disabled={loading || !targetInput.trim()}
+                  disabled={loading || (!targetInput.trim() && !advTargetName.trim() && !advIpAddress.trim() && !advFacePhoto)}
                   className="px-7 py-3 text-sm font-semibold rounded-xl bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
                 >
-                  {loading ? 'Searching…' : 'Search'}
+                  {loading ? 'Running Auto-Pilot…' : 'Search'}
                 </button>
               </div>
             </form>
@@ -2005,7 +2219,7 @@ export default function App() {
               )}
 
               {uploadedLocationMarkers.length > 0 && (
-                <OsintGoogleMap
+                <OpenSourceMap
                   isDark={isDark}
                   zoom={13}
                   caption={`Location Metadata Extracted From Uploaded File(s) (${uploadedLocationMarkers.length})`}
@@ -2090,6 +2304,7 @@ export default function App() {
           {/* Active View */}
           {activeView === 'profiler' && (
             <ProfilerView
+              authSession={authSession}
               result={result}
               loading={loading}
               error={error}
@@ -2106,6 +2321,7 @@ export default function App() {
                 setHelperTab(tab);
                 setActiveView('framework');
               }}
+              onOpenThreatFeeds={() => setActiveView('threat_intel')}
               isDark={isDark}
               uploadedFiles={uploadedFiles}
               resultsHistory={resultsHistory}
@@ -2115,6 +2331,32 @@ export default function App() {
               onCheckMyIp={handleCheckMyIp}
               onDownloadHtmlReport={handleDownloadHtmlReport}
               onDownloadMarkdownReport={handleDownloadReport}
+              customLinks={activeDossier.customLinks}
+              onAddCustomLink={handleAddCustomLink}
+              liveOverwatch={overwatchReport}
+              onOpenOverwatch={() => setActiveView('overwatch')}
+            />
+          )}
+
+          {activeView === 'overwatch' && (
+            <GeoSentinelView
+              authSession={authSession}
+              activeResult={result}
+              report={overwatchReport}
+              onReportUpdate={setOverwatchReport}
+              onPinObservable={handlePinObservable}
+              pinnedValues={pinnedValues}
+              isDark={isDark}
+            />
+          )}
+
+          {activeView === 'threat_intel' && (
+            <ThreatIntelView
+              authSession={authSession}
+              activeResult={result}
+              onPivot={runInvestigation}
+              onPinObservable={handlePinObservable}
+              pinnedValues={pinnedValues}
             />
           )}
 
@@ -2159,6 +2401,24 @@ export default function App() {
               onInvestigationCaptured={handleLabInvestigationCaptured}
               onHeaderTraceCaptured={handleHeaderTraceCaptured}
               authSession={authSession}
+            />
+          )}
+
+          {activeView === 'digital_rescue' && (
+            <DigitalRescuePanel isDark={isDark} />
+          )}
+
+          {activeView === 'open_map' && (
+            <OpenGeoMapView
+              authSession={authSession}
+              onPinObservable={handlePinObservable}
+              pinnedValues={pinnedValues}
+              isDark={isDark}
+              activeResult={result}
+              myIpTelemetry={myIpTelemetry}
+              loadingMyIp={loadingMyIp}
+              onRefreshMyIp={handleCheckMyIp}
+              onPivotTarget={runInvestigation}
             />
           )}
 

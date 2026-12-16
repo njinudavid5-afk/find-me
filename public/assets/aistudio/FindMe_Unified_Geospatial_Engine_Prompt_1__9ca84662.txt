@@ -1,0 +1,329 @@
+FINDME — COMPLETE GEOLOCATION & INTELLIGENCE MAP ENGINE
+MASTER CODE IMPLEMENTATION DIRECTIVE
+
+MISSION
+Completely replace the existing broken map and rebuild it into one unified, fully functional geospatial engine.
+
+CORE REQUIREMENT
+Whenever an authorized user's device has location sharing enabled and supplies location updates, FindMe must ingest that information, validate it and plot it on the central map. All other supported geographic information must flow into that same map.
+
+Do not create separate maps or disconnected location services.
+
+1. DELETE AND REBUILD
+
+Inspect the entire existing codebase before editing.
+
+Identify and remove:
+- Broken map components.
+- Duplicate location engines.
+- Hardcoded coordinates.
+- Fake location markers.
+- Mock GPS responses.
+- Simulated live telemetry.
+- Conflicting map states.
+- Broken API connections.
+- Duplicate event listeners.
+- Unused geolocation dependencies.
+
+Preserve unrelated working FindMe functionality. Do not delete files until their dependencies and purpose have been inspected.
+
+2. CENTRAL GEOSPATIAL ENGINE
+
+Create one central service: FindMeGeoEngine.
+
+Architecture:
+FindMe Application
+ -> FindMeGeoEngine
+ -> Unified Data Ingestion
+ -> Source Authentication
+ -> Location Validation
+ -> Data Normalization
+ -> PostgreSQL + PostGIS (or the existing reliable database)
+ -> Real-Time Event System
+ -> Unified Map Renderer
+ -> Entity Dossier / Overwatch / Nexus Graph
+
+Every data source must use a common adapter interface and feed one authoritative location-event pipeline.
+
+3. AUTOMATIC USER LOCATION DETECTION
+
+Implement browser-based geolocation using the actual Geolocation API.
+
+When an authenticated user opens FindMe:
+1. Check location permission status where supported.
+2. If permission has not been granted, request it through the browser's normal permission interface.
+3. If denied, show a clear permission status and instructions for changing it.
+4. If granted, acquire the device's actual coordinates.
+5. Validate the returned coordinates and accuracy.
+6. Submit the event to the authenticated backend.
+7. Persist the event with its timestamp, accuracy and device identity.
+8. Update the central map only after successful validation.
+9. Continue receiving updates while the user-authorized sharing session is active.
+10. Stop updates when sharing is revoked, permission is withdrawn or the session ends.
+
+Use navigator.geolocation.watchPosition with enableHighAccuracy enabled, a bounded maximumAge and timeout. Handle success and error callbacks. Store the watch ID and call clearWatch when sharing stops or the component unmounts.
+
+Do not assume that permission being enabled guarantees a fresh GPS fix. Do not report cached coordinates as live coordinates. Browser geolocation requires HTTPS (or localhost) and explicit permission. Browser tabs cannot guarantee continuous background tracking; implement a native Android/iOS location service if background updates are required.
+
+4. LIVE MAP LOCATION SYNCHRONIZATION
+
+Every authorized location event must follow:
+Device Location
+ -> Authenticated API
+ -> Coordinate and Timestamp Validation
+ -> Persist Location Event
+ -> Publish Event
+ -> Update Existing Map Marker
+ -> Update Entity Dossier
+ -> Update Location History
+
+Use WebSockets or Server-Sent Events. Use stable entity and device identifiers. Update an existing marker instead of creating duplicates. Preserve historical events. Show last update, accuracy and freshness. Do not label stale cached coordinates as live.
+
+5. MULTI-USER LOCATION SYSTEM
+
+Support multiple users who explicitly authorize sharing with FindMe.
+
+Each device record must include:
+- Unique device ID.
+- Authenticated owner.
+- Sharing permission and status.
+- Last location timestamp.
+- Latest validated coordinates.
+- Location accuracy.
+- Historical location events.
+
+Provide start sharing, stop sharing, revoke access, sharing expiration and disconnected-device status. Enforce server-side access control so only authorized viewers can see private locations. Do not track people merely because they are online or using a social platform.
+
+6. SOCIAL MEDIA LOCATION INTEGRATION
+
+Build adapters for documented, authorized data imports from platforms where permitted, potentially including Instagram, WhatsApp, Facebook and Google Maps location sharing.
+
+Requirements:
+- Use official APIs and authorized sharing mechanisms.
+- Use OAuth only where supported.
+- Store tokens securely on the server.
+- Verify permissions and sharing scope.
+- Preserve source identity and original timestamps.
+- Validate imported coordinates.
+- Display imported locations on the central map only when actual coordinates are supplied.
+- Distinguish imported location events from direct device GPS.
+- Display “LIVE LOCATION INTEGRATION UNAVAILABLE” when a platform does not expose the required data.
+
+Do not scrape private location-sharing feeds, bypass authentication, reverse-engineer private endpoints or claim access to another user's private live-sharing session. Provide a voluntary, consent-based FindMe sharing link as an alternative.
+
+7. AVIATION TRACKING
+
+Integrate legitimate public aviation data providers through documented APIs, such as OpenSky Network or ADS-B Exchange where access, licensing and terms permit.
+
+Display available fields:
+- Aircraft identifier.
+- Callsign where available.
+- Aircraft type where available.
+- Latitude and longitude.
+- Altitude.
+- Ground speed.
+- Heading.
+- Last update.
+- Provider and data freshness.
+
+Display aircraft on the same map using a distinct marker type. Respect API credentials, rate limits, attribution and licensing. Do not infer that a particular person is aboard an aircraft or associate aircraft with individuals without reliable, authorized evidence.
+
+8. CAMERA INTEGRATION
+
+Create a camera adapter for legitimately accessible public feeds and user-owned or otherwise authorized cameras.
+
+Potential sources:
+- Public traffic cameras.
+- Public weather cameras.
+- Public transport cameras.
+- Public environmental cameras.
+- Authorized institutional feeds.
+- User-owned IP cameras.
+
+Each camera record should include camera ID, coordinates, provider, category, permitted feed URL, availability, last update, access status and attribution/licensing.
+
+Display camera markers on the same map. Open available authorized feeds in an information panel. Detect broken feeds and show unavailable status. Do not bypass authentication, access restrictions or expose private CCTV feeds. Do not implement facial recognition or covert person tracking.
+
+9. SATELLITE AND MAP LAYERS
+
+Use OpenStreetMap as the default base map with correct attribution. Add satellite imagery only through legitimate providers and according to their terms, such as Esri World Imagery or Sentinel Hub where access is configured.
+
+Support:
+- Standard map.
+- Satellite imagery.
+- Terrain where available.
+- Geographic overlays.
+- Imagery timestamps and provider attribution.
+- Loading and tile-error states.
+- Secure provider credentials where required.
+
+Do not describe periodically updated satellite imagery as live satellite surveillance.
+
+10. OTHER GEOSPATIAL SOURCES
+
+Support:
+- EXIF GPS extraction from user-uploaded images, only when metadata exists.
+- Approximate IP geolocation from a legitimate provider.
+- Public geographic datasets.
+- Historical location records.
+- Authorized location imports.
+
+Identify the source of every record. Do not combine approximate IP coordinates and precise GPS into one misleading location. If EXIF GPS metadata is missing, report that no coordinates were found.
+
+11. UNIFIED LOCATION RECORD
+
+Use a validated event schema similar to:
+
+{
+  "event_id": "uuid",
+  "entity_id": "entity_id",
+  "device_id": "device_id",
+  "source": "device_gps",
+  "source_provider": "provider_name",
+  "latitude": 0.0,
+  "longitude": 0.0,
+  "accuracy_meters": null,
+  "source_timestamp": "ISO-8601",
+  "received_timestamp": "ISO-8601",
+  "verification_status": "verified",
+  "freshness_status": "current",
+  "consent_status": "authorized",
+  "metadata": {}
+}
+
+Implement strict validation:
+- Latitude must be between -90 and 90.
+- Longitude must be between -180 and 180.
+- Reject missing or non-finite coordinates.
+- Never substitute missing values with zero.
+- Validate timestamps and reject impossible or malformed values.
+- Detect duplicate events.
+- Preserve original source timestamps and server receipt timestamps.
+- Record provenance and authorization context.
+- Do not invent accuracy or confidence values.
+- Do not promote approximate or unverified data to verified GPS.
+
+12. CENTRAL MAP INTERFACE
+
+Build one responsive map with independently filterable layers:
+- Authorized devices.
+- Authorized social-location imports.
+- Public aviation data.
+- Authorized public camera feeds.
+- Satellite imagery.
+- EXIF coordinates.
+- Approximate IP geolocation.
+- Historical events.
+
+All layers must use the same map renderer and event model.
+
+Selecting a marker opens a unified information panel showing coordinates, source, provider, timestamp, accuracy where available, verification status, freshness and associated permitted records.
+
+Use distinct marker styles for different source types. Include marker clustering, search, date/source filters, layer controls, zoom/pan and a clear legend. Do not show decorative controls that do nothing.
+
+13. BACKEND AND DATABASE
+
+Inspect and reuse the existing reliable backend and database where practical. Do not introduce a second backend unnecessarily.
+
+If a replacement is genuinely required, a suitable option is Python FastAPI, PostgreSQL/PostGIS, SQLAlchemy, migrations and WebSockets.
+
+Required API capabilities:
+- POST /api/geo/events
+- GET /api/geo/entities
+- GET /api/geo/entities/{id}/location
+- GET /api/geo/entities/{id}/history
+- POST /api/geo/devices/register
+- POST /api/geo/sharing/start
+- POST /api/geo/sharing/stop
+- GET /api/geo/sources
+- GET /api/geo/health
+
+Protect private location records with authentication and authorization. Keep database credentials and private API keys out of frontend code. Add rate limiting, request validation, audit logs, migrations and appropriate retention controls.
+
+14. ERROR HANDLING AND SOURCE HEALTH
+
+Handle:
+- GPS permission denial.
+- GPS unavailable or timeout.
+- Network disconnection.
+- Invalid coordinates.
+- Expired sessions.
+- Missing API credentials.
+- API rate limits.
+- Provider downtime.
+- Database failures.
+- WebSocket disconnections.
+- Missing EXIF data.
+- Unavailable camera feeds.
+- Missing satellite imagery.
+
+Show actual errors and per-provider connection status. Never silently generate substitute data. Include retry/backoff where appropriate and avoid retry storms.
+
+15. AUTOMATED TESTING
+
+Create automated unit, integration and end-to-end tests covering at least:
+1. Initial location permission flow.
+2. Successful GPS acquisition using a mocked browser geolocation provider in tests.
+3. Coordinate validation.
+4. Invalid coordinate rejection.
+5. Event persistence.
+6. Real-time map marker creation.
+7. Existing marker updates.
+8. Duplicate event prevention.
+9. Multiple authorized devices.
+10. Sharing revocation.
+11. Unauthorized access rejection.
+12. Social location import validation.
+13. Aviation data ingestion using provider fixtures.
+14. Camera feed availability and failure states.
+15. Satellite layer loading and attribution.
+16. EXIF extraction with and without GPS metadata.
+17. IP geolocation classification.
+18. Historical location retrieval.
+19. WebSocket reconnection.
+20. Database synchronization.
+21. Entity Dossier synchronization.
+22. Nexus Graph synchronization.
+23. Overwatch synchronization.
+24. Missing API key handling.
+25. Full application build and startup.
+
+Run the automated test suite at least 100 times across repeatable, isolated test runs. Use controlled fixtures and mocked external services for repeatability. Also run integration checks against real providers only when valid credentials and network access are configured.
+
+Do not claim 100 successful runs unless the test runner actually confirms them. Record run count, pass/fail totals, failures, runtime errors and configuration gaps. Fix reproducible failures and rerun the tests. Do not alter tests merely to hide failures.
+
+16. IMPLEMENTATION RULES
+
+- Inspect the whole project before editing.
+- Identify the actual frameworks, dependencies and entry points.
+- Preserve existing working FindMe functionality.
+- Remove the old broken map architecture safely.
+- Implement the backend, data pipeline and frontend integration.
+- Reuse working services and avoid duplicate infrastructure.
+- Do not generate a frontend-only mockup.
+- Do not hardcode API keys or coordinates.
+- Do not invent provider capabilities.
+- Do not leave placeholder integrations presented as complete.
+- Do not leave unfinished TODO implementations.
+- Do not claim tests passed without execution.
+- Do not overwrite unrelated user work.
+- If credentials are missing, implement the adapter and configuration flow, and show a clear “not configured” state.
+
+17. DEFINITION OF DONE
+
+The rebuild is complete only when:
+1. An authorized user enables location sharing.
+2. Their actual device coordinates are acquired with permission.
+3. The backend authenticates, validates and stores the event.
+4. The central map displays the correct marker.
+5. New authorized location events update the same marker.
+6. Location history is preserved.
+7. Other permitted data sources appear on the same map.
+8. Every marker is traceable to its actual source.
+9. All connected FindMe modules receive consistent records.
+10. Unauthorized location access is rejected.
+11. The application builds and runs.
+12. Automated tests execute and their real results are reported.
+
+FINAL COMMAND:
+Replace the existing map system, implement the unified geospatial engine, connect actual authorized data sources, execute the tests and repair failures. Do not return a mockup, a plan or an unsupported claim of success. Modify the actual project files.

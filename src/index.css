@@ -35,3 +35,8 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+.findme-dark-osm-tiles {
+  filter: invert(100%) hue-rotate(180deg) brightness(95%) contrast(92%);
+}
+

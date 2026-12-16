@@ -15,6 +15,7 @@ import type {
   OracleAnalysis,
   OracleExplanation,
   OracleInformationGap,
+  SearchTargetHints,
   SourceReliabilityTier,
   TargetType,
   VerityClaim,
@@ -70,12 +71,17 @@ function tierDescription(tier: SourceReliabilityTier): string {
 
 function normalizeIsoDate(raw?: string): string | null {
   if (!raw) return null;
-  const trimmed = raw.trim();
+  let trimmed = raw.trim();
   // Wayback 14-digit timestamp: YYYYMMDDHHMMSS
   if (/^\d{14}$/.test(trimmed)) {
     const iso = `${trimmed.slice(0, 4)}-${trimmed.slice(4, 6)}-${trimmed.slice(6, 8)}T${trimmed.slice(8, 10)}:${trimmed.slice(10, 12)}:${trimmed.slice(12, 14)}Z`;
     const parsed = Date.parse(iso);
     return Number.isNaN(parsed) ? null : new Date(parsed).toISOString();
+  }
+  // EXIF timestamp: YYYY:MM:DD HH:MM:SS or YYYY:MM:DD
+  const exifMatch = trimmed.match(/^(\d{4}):(\d{2}):(\d{2})(?:\s+(\d{2}:\d{2}:\d{2}))?/);
+  if (exifMatch) {
+    trimmed = `${exifMatch[1]}-${exifMatch[2]}-${exifMatch[3]}${exifMatch[4] ? `T${exifMatch[4]}Z` : 'T00:00:00Z'}`;
   }
   const parsed = Date.parse(trimmed);
   if (Number.isNaN(parsed)) return null;
@@ -466,6 +472,38 @@ export function buildVerityReport(
     }
   }
 
+  if (partial.threatIntel) {
+    const ti = partial.threatIntel;
+    const onlineFeeds = ti.feedsChecked.filter((f) => f.status !== 'unavailable').length;
+    if (ti.matches.length > 0) {
+      for (const m of ti.matches.slice(0, 5)) {
+        pushClaim(
+          `LIVE THREAT IOC MATCH (${m.feedSource}): ${m.ioc} flagged for ${m.malwareFamily || m.threatType} (${m.confidence}% confidence).`,
+          'fact',
+          'A1',
+          m.feedSource,
+          m.referenceUrl
+        );
+      }
+    } else if (onlineFeeds > 0) {
+      pushClaim(
+        `Correlated ${ti.correlatedIocs.length} observable(s) across ${onlineFeeds} live malware & threat feeds — zero active blocklist hits.`,
+        'fact',
+        'A1',
+        'Live Threat Intel Sweep'
+      );
+    }
+  }
+
+  if (partial.faceIntel && partial.faceIntel.faces.length > 0) {
+    pushClaim(
+      `Integrated face correlation processed ${partial.faceIntel.faces.length} visual subject(s) (pHash ${partial.faceIntel.visualPerceptualHash.slice(0, 12)}…).`,
+      'corroborated',
+      'B2',
+      'Integrated Face Recognition'
+    );
+  }
+
   const factsCount = claims.filter((c) => c.classification === 'fact').length;
   const assumptionsCount = claims.filter((c) => c.classification === 'assumption').length;
 
@@ -582,17 +620,109 @@ export function buildChronosTimeline(
     if (seenSubDates.size >= 4) break;
   }
 
+  const seenLocationTimelineKeys = new Set<string>();
+  const pushLocationMilestone = (
+    ts: string | undefined,
+    ev: Omit<ChronosEvent, 'id' | 'timestamp'>
+  ) => {
+    const targetTs = normalizeIsoDate(ts) ?? normalizeIsoDate(partial.timestamp);
+    if (!targetTs) return;
+    const dedupeKey = `${targetTs.slice(0, 10)}::${(ev.locationText || ev.title).toLowerCase()}::${ev.source.toLowerCase()}`;
+    if (seenLocationTimelineKeys.has(dedupeKey)) return;
+    seenLocationTimelineKeys.add(dedupeKey);
+    push({
+      ...ev,
+      timestamp: targetTs,
+    });
+  };
+
   for (const acct of partial.usernameChecks ?? []) {
     if (acct.status !== 'found') continue;
     const joined = acct.metadata?.Created ?? acct.metadata?.Joined ?? acct.metadata?.Updated;
+    const acctLoc =
+      acct.locationLabel?.trim() ||
+      (typeof acct.metadata?.Location === 'string' ? acct.metadata.Location.trim() : '');
     if (typeof joined === 'string' && joined.trim()) {
       push({
         timestamp: joined.trim(),
         category: 'account',
-        title: `${acct.platform} Account Milestone`,
-        description: `Public account metadata timestamp for @${partial.target} on ${acct.platform}.`,
+        title: acctLoc
+          ? `${acct.platform} Account Milestone (${acctLoc})`
+          : `${acct.platform} Account Milestone`,
+        description: acctLoc
+          ? `Public account metadata timestamp for ${acct.handle || partial.target} on ${acct.platform} · Profile location: ${acctLoc}.`
+          : `Public account metadata timestamp for ${acct.handle || partial.target} on ${acct.platform}.`,
         source: acct.platform,
         evidenceUrl: acct.url,
+        ...(acctLoc
+          ? {
+              locationText: acctLoc,
+              latitude: acct.latitude,
+              longitude: acct.longitude,
+              signalType: 'profile_bio' as const,
+            }
+          : {}),
+      });
+    }
+  }
+
+  // Chronological Location Intelligence: dated public posts, check-ins, landmarks, EXIF geotags, and active disclosures
+  for (const loc of partial.profileLocations ?? []) {
+    const hasPostDate = Boolean(loc.publishedAt && normalizeIsoDate(loc.publishedAt));
+    const signalLabel =
+      loc.signalType === 'checkin_geotag'
+        ? 'Public Post Check-In'
+        : loc.signalType === 'public_post'
+          ? 'Public Post Location'
+          : loc.signalType === 'landmark'
+            ? 'Image Landmark Signal'
+            : loc.signalType === 'exif_geotag'
+              ? 'EXIF Geotag Location'
+              : 'Public Location Signal';
+    pushLocationMilestone(loc.publishedAt ?? partial.timestamp, {
+      category: loc.signalType === 'exif_geotag' ? 'exif' : 'location',
+      title: `${signalLabel}: ${loc.locationText}`,
+      description:
+        loc.snippet ||
+        loc.resolvedAddress ||
+        `${hasPostDate ? 'Chronological public disclosure' : 'Active profile location reference'} observed on ${loc.source}.`,
+      source: loc.source,
+      evidenceUrl: loc.evidenceUrl,
+      locationText: loc.locationText,
+      latitude: loc.latitude,
+      longitude: loc.longitude,
+      signalType: loc.signalType ?? 'profile_bio',
+    });
+  }
+
+  if (partial.faceIntel) {
+    if (partial.faceIntel.exifLocation) {
+      const exifLoc = partial.faceIntel.exifLocation;
+      pushLocationMilestone(exifLoc.publishedAt ?? partial.faceIntel.captureTimestamp ?? partial.timestamp, {
+        category: 'exif',
+        title: `Geotag Intelligence: ${exifLoc.label}`,
+        description:
+          partial.faceIntel.deviceClues.length > 0
+            ? `${partial.faceIntel.deviceClues.join(' · ')} (${exifLoc.source})`
+            : `Image metadata location reference from ${exifLoc.source}.`,
+        source: exifLoc.source,
+        locationText: exifLoc.label,
+        latitude: exifLoc.lat,
+        longitude: exifLoc.lng,
+        signalType: exifLoc.signalType === 'landmark' ? 'landmark' : 'exif_geotag',
+      });
+    }
+    for (const lm of partial.faceIntel.landmarkClues ?? []) {
+      const lmLabel = [lm.landmark, lm.regionOrCountry].filter(Boolean).join(', ');
+      pushLocationMilestone(partial.faceIntel.captureTimestamp ?? partial.timestamp, {
+        category: 'location',
+        title: `Visual Landmark Identified: ${lmLabel}`,
+        description: `${lm.evidence}${lm.resolvedAddress ? ` · ${lm.resolvedAddress}` : ''}`,
+        source: 'Image Landmark Intelligence',
+        locationText: lmLabel,
+        latitude: lm.lat,
+        longitude: lm.lng,
+        signalType: 'landmark',
       });
     }
   }
@@ -608,14 +738,35 @@ export function buildChronosTimeline(
   }
   for (const loc of partial.macIntel?.bssidLocations ?? []) {
     if (loc.lastSeen) {
+      const locDesc = loc.address || `${loc.latitude.toFixed(4)}, ${loc.longitude.toFixed(4)}`;
       push({
         timestamp: loc.lastSeen,
-        category: 'network',
-        title: `BSSID Observed (${loc.source})`,
-        description: `${loc.address || `${loc.latitude.toFixed(4)}, ${loc.longitude.toFixed(4)}`}`,
+        category: 'location',
+        title: `BSSID Geolocation Observed (${loc.source})`,
+        description: locDesc,
         source: loc.source,
+        locationText: locDesc,
+        latitude: loc.latitude,
+        longitude: loc.longitude,
+        signalType: 'network',
       });
     }
+  }
+
+  if (partial.geoIp && (partial.geoIp.city || partial.geoIp.country)) {
+    const geoLabel = [partial.geoIp.city, partial.geoIp.region, partial.geoIp.country]
+      .filter(Boolean)
+      .join(', ');
+    pushLocationMilestone(partial.timestamp, {
+      category: 'location',
+      title: `IP Geolocation Reference (${partial.geoIp.ip})`,
+      description: `${geoLabel}${partial.geoIp.org ? ` · ${partial.geoIp.org}` : ''}`,
+      source: 'GeoIP Telemetry',
+      locationText: geoLabel,
+      latitude: partial.geoIp.latitude,
+      longitude: partial.geoIp.longitude,
+      signalType: 'network',
+    });
   }
 
   // Always anchor current investigation snapshot
@@ -713,7 +864,8 @@ export function buildNexusEdges(
 export async function lookupBusinessAndAssetLinks(
   query: string,
   detectedType: TargetType,
-  partial: Omit<InvestigationResult, 'entities' | 'threatAssessment' | 'multiHopGraph'>
+  partial: Omit<InvestigationResult, 'entities' | 'threatAssessment' | 'multiHopGraph'>,
+  hints?: SearchTargetHints
 ): Promise<BusinessAssetLink[]> {
   const assets: BusinessAssetLink[] = [];
   const seen = new Set<string>();
@@ -724,8 +876,11 @@ export async function lookupBusinessAndAssetLinks(
     assets.push(item);
   };
 
-  // Derive primary search entity from target, RDAP registrant, or social real name
+  // Derive primary search entity from explicit name hint, verified social real name, or target
   const realNames: string[] = [];
+  if (hints?.targetName?.trim()) {
+    realNames.push(hints.targetName.trim());
+  }
   for (const acct of partial.usernameChecks ?? []) {
     if (acct.status === 'found' && typeof acct.metadata?.Name === 'string' && acct.metadata.Name.trim()) {
       realNames.push(acct.metadata.Name.trim());
@@ -735,7 +890,7 @@ export async function lookupBusinessAndAssetLinks(
         id: `asset-company-${acct.metadata.Company}`,
         name: acct.metadata.Company.trim(),
         assetType: 'company',
-        roleOrRelation: `Listed employer / company on ${acct.platform}`,
+        roleOrRelation: `Listed organization on ${acct.platform}`,
         source: acct.platform,
         evidenceUrl: acct.url,
         reliabilityTier: 'C3',
@@ -746,7 +901,7 @@ export async function lookupBusinessAndAssetLinks(
         id: `asset-web-${acct.metadata.Website}`,
         name: acct.metadata.Website.trim(),
         assetType: 'domain_asset',
-        roleOrRelation: `Owned / linked web asset on ${acct.platform}`,
+        roleOrRelation: `Official web asset linked on ${acct.platform}`,
         source: acct.platform,
         evidenceUrl: acct.metadata.Website.trim(),
         reliabilityTier: 'B2',
@@ -760,8 +915,8 @@ export async function lookupBusinessAndAssetLinks(
       name: site.domain,
       assetType: 'domain_asset',
       identifier: site.ip,
-      roleOrRelation: `Matching live domain (${site.ip}${site.hasMail ? ', active mail' : ''})`,
-      source: 'DNS & Web Infrastructure Discovery',
+      roleOrRelation: `Verified linked domain (${site.ip}${site.hasMail ? ', active mail' : ''})`,
+      source: 'Verified Domain Resolution',
       evidenceUrl: `https://${site.domain}`,
       reliabilityTier: 'A1',
     });
@@ -788,6 +943,32 @@ export async function lookupBusinessAndAssetLinks(
   )
     .replace(/^@+/, '')
     .trim();
+
+  const entityTokens = cleanEntityQuery
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((t) => t.length >= 2);
+  const hintLocationTokens = (hints?.locationHint ?? '')
+    .toLowerCase()
+    .split(/[\s,]+/)
+    .filter((t) => t.length >= 3);
+
+  const isPlausibleRegistryHit = (label: string, desc = ''): boolean => {
+    const hay = `${label} ${desc}`.toLowerCase();
+    // If multi-word name (e.g. "Elon Musk"), require at least two name tokens or exact phrase
+    if (entityTokens.length >= 2) {
+      if (hay.includes(cleanEntityQuery.toLowerCase())) return true;
+      const matches = entityTokens.filter((t) => hay.includes(t)).length;
+      if (matches < Math.min(2, entityTokens.length)) return false;
+      if (hintLocationTokens.length > 0 && desc) {
+        // Don't discard purely because desc omits city, unless desc explicitly names a completely different country/city match? Keep permissive when all name tokens match.
+      }
+      return true;
+    }
+    // Single handle: require exact token boundary match to prevent noisy substring matches
+    if (cleanEntityQuery.length < 4) return false;
+    return hay.includes(cleanEntityQuery.toLowerCase());
+  };
 
   if (cleanEntityQuery.length >= 3 && detectedType !== 'hash' && detectedType !== 'ip' && detectedType !== 'mac') {
     const enc = encodeURIComponent(cleanEntityQuery);
@@ -839,7 +1020,7 @@ export async function lookupBusinessAndAssetLinks(
       for (const row of gleifRes.value.data) {
         const attr = row.attributes;
         const legalName = attr?.entity?.legalName?.name;
-        if (!legalName) continue;
+        if (!legalName || !isPlausibleRegistryHit(legalName)) continue;
         const hq = [attr?.entity?.headquartersAddress?.city, attr?.entity?.headquartersAddress?.country]
           .filter(Boolean)
           .join(', ');
@@ -880,7 +1061,7 @@ export async function lookupBusinessAndAssetLinks(
 
     if (wikiRes.status === 'fulfilled' && Array.isArray(wikiRes.value?.search)) {
       for (const ent of wikiRes.value.search) {
-        if (!ent.label) continue;
+        if (!ent.label || !isPlausibleRegistryHit(ent.label, ent.description)) continue;
         addAsset({
           id: `wd-${ent.id}`,
           name: ent.label,
@@ -903,7 +1084,8 @@ export async function lookupBusinessAndAssetLinks(
 export async function buildOracleAnalysis(
   partial: Omit<InvestigationResult, 'entities' | 'threatAssessment' | 'multiHopGraph'>,
   businessAssets: BusinessAssetLink[],
-  aiClient: GoogleGenAI | null
+  aiClient: GoogleGenAI | null,
+  hints?: SearchTargetHints
 ): Promise<OracleAnalysis> {
   const gaps: OracleInformationGap[] = [];
   const explanations: OracleExplanation[] = [];
@@ -1024,6 +1206,9 @@ export async function buildOracleAnalysis(
     try {
       const contextLines = [
         `Target: ${partial.target} (${partial.detectedType})`,
+        hints?.targetName ? `Target Name Filter: ${hints.targetName}` : '',
+        hints?.preferredSite ? `Target Active Platform/Site Filter: ${hints.preferredSite}` : '',
+        hints?.locationHint ? `Target Location/Context Filter: ${hints.locationHint}` : '',
         partial.geoIp ? `GeoIP: ${partial.geoIp.ip} (${partial.geoIp.city ?? ''}, ${partial.geoIp.country ?? ''}, ${partial.geoIp.org ?? ''})` : '',
         partial.rdap ? `RDAP: ${partial.rdap.registrar ?? partial.rdap.name ?? ''}` : '',
         businessAssets.length > 0
@@ -1036,8 +1221,9 @@ export async function buildOracleAnalysis(
         .filter(Boolean)
         .join('\n');
 
-      const prompt = `You are FindMe Oracle, an intelligence analyst producing strictly source-backed explanations.
-Based ONLY on public facts verifiable via Google Search and the telemetry below, summarize who or what this target is, any publicly documented business/corporate/asset connections, and key next verification steps. Never invent facts or private data. Keep to 3 concise sentences.
+      const prompt = `You are a Senior Intelligence Analyst producing strictly verified, noise-free assessments.
+Lock onto the exact entity matching ALL Target & Filter constraints below. Do NOT mix homonyms/unrelated people, and NEVER invent private data, fake net worth, fake IPs, or speculative locations.
+Summarize who or what this entity is, verified corporate/asset linkages, and high-value verification gaps in 3 crisp, factual sentences.
 ${contextLines}`;
 
       const resp = await aiClient.models.generateContent({
@@ -1950,12 +2136,13 @@ export async function buildExecutiveSubjectProfile(params: {
   partial: Omit<InvestigationResult, 'entities' | 'threatAssessment' | 'multiHopGraph'>;
   businessAssets: BusinessAssetLink[];
   aiClient: GoogleGenAI | null;
+  hints?: SearchTargetHints;
 }): Promise<ExecutiveSubjectProfile> {
-  const {target, detectedType, partial, businessAssets, aiClient} = params;
+  const {target, detectedType, partial, businessAssets, aiClient, hints} = params;
   const cleanTarget = target.replace(/^@+/, '').trim();
 
-  // 1. Deterministic baseline extraction
-  let fullName = cleanTarget;
+  // 1. Deterministic baseline extraction (Zero fabricated defaults)
+  let fullName = hints?.targetName?.trim() || cleanTarget;
   let vitalStatus: ExecutiveSubjectProfile['vitalStatus'] =
     detectedType === 'domain' || detectedType === 'ip' ? 'Active Organization' : 'Living / Active';
   let primaryResidenceOrBase: string | undefined;
@@ -1964,40 +2151,46 @@ export async function buildExecutiveSubjectProfile(params: {
   const primaryRolesAndAffiliations: string[] = [];
   const keyHoldingsOrEnterprises: ExecutiveSubjectProfile['keyHoldingsOrEnterprises'] = [];
   let biographicalSnippet: string | undefined;
-  let confidenceGrade: ExecutiveSubjectProfile['confidenceGrade'] = 'B2 Sourced Public Knowledge';
+  let confidenceGrade: ExecutiveSubjectProfile['confidenceGrade'] = 'C3 Working Intelligence';
 
-  // Check public records (e.g. Wikipedia entry)
+  // Check verified Wikipedia entry matching the target/name (only when corroborated by multi-word name or explicit targetName)
   const wikiRec = partial.publicRecords?.find(
     (r) => r.source.toLowerCase().includes('wikipedia') && r.status === 'match'
   );
-  if (wikiRec) {
-    if (wikiRec.title && wikiRec.title.length > fullName.length) {
-      fullName = wikiRec.title;
-    }
-    if (wikiRec.summary) {
-      biographicalSnippet = wikiRec.summary;
-      const nameMatch = wikiRec.summary.match(/^([A-Z][a-zA-Z\s.-]+?)\s*\(/);
-      if (nameMatch?.[1] && nameMatch[1].length > 3) {
-        fullName = nameMatch[1].trim();
+  if (wikiRec && (hints?.targetName?.trim() || cleanTarget.includes(' '))) {
+    const queryLower = (hints?.targetName || cleanTarget).toLowerCase();
+    const titleLower = (wikiRec.title || '').toLowerCase();
+    const tokens = queryLower.split(/\s+/).filter((t) => t.length >= 3);
+    const matchedCount = tokens.filter((t) => titleLower.includes(t) || (wikiRec.summary ?? '').toLowerCase().includes(t)).length;
+    const strongWikiMatch = tokens.length >= 2 ? matchedCount >= 2 : titleLower === queryLower;
+
+    if (strongWikiMatch) {
+      if (wikiRec.title && wikiRec.title.length > fullName.length && !hints?.targetName) {
+        fullName = wikiRec.title;
       }
-      if (/died|deceased|was an?|late\s/i.test(wikiRec.summary) && !/living|born/i.test(wikiRec.summary.slice(0, 80))) {
-        vitalStatus = 'Deceased';
-      }
-      if (/billionaire|net worth|wealth/i.test(wikiRec.summary)) {
-        estimatedNetWorthOrHoldings = 'High Net Worth Individual (Forbes / Bloomberg Billionaires Index)';
+      if (wikiRec.summary) {
+        biographicalSnippet = wikiRec.summary;
+        const nameMatch = wikiRec.summary.match(/^([A-Z][a-zA-Z\s.-]+?)\s*\(/);
+        if (nameMatch?.[1] && nameMatch[1].length > 3 && !hints?.targetName) {
+          fullName = nameMatch[1].trim();
+        }
+        if (/died|deceased|was an?|late\s/i.test(wikiRec.summary) && !/living|born/i.test(wikiRec.summary.slice(0, 80))) {
+          vitalStatus = 'Deceased';
+        }
+        confidenceGrade = 'B2 Sourced Public Knowledge';
       }
     }
   }
 
-  // Check profile locations for residence / base
+  // Verified profile locations or real network IP location (never from guessed domains)
   if (partial.profileLocations && partial.profileLocations.length > 0) {
     const topLoc = partial.profileLocations[0];
     primaryResidenceOrBase = topLoc.resolvedAddress || topLoc.locationText;
-  } else if (partial.geoIp) {
-    primaryResidenceOrBase = [partial.geoIp.city, partial.geoIp.region, partial.geoIp.country].filter(Boolean).join(', ');
+  } else if (partial.geoIp && (detectedType === 'ip' || detectedType === 'domain' || detectedType === 'url' || detectedType === 'email' || detectedType === 'mac')) {
+    primaryResidenceOrBase = [partial.geoIp.city, partial.geoIp.region, partial.geoIp.country].filter(Boolean).join(', ') || undefined;
   }
 
-  // Populate key holdings & roles from businessAssets
+  // Populate verified holdings from businessAssets
   for (const asset of businessAssets) {
     keyHoldingsOrEnterprises.push({
       name: asset.name,
@@ -2005,45 +2198,71 @@ export async function buildExecutiveSubjectProfile(params: {
       filingOrIdentifier: asset.identifier,
       url: asset.evidenceUrl,
     });
-    if (asset.roleOrRelation && !primaryRolesAndAffiliations.includes(asset.roleOrRelation)) {
+    if (asset.roleOrRelation && !primaryRolesAndAffiliations.includes(`${asset.name} (${asset.roleOrRelation})`)) {
       primaryRolesAndAffiliations.push(`${asset.name} (${asset.roleOrRelation})`);
     }
   }
 
-  // Verified official profiles from username checks
+  // Verified official profiles from username checks (exclude uncorrelated homonym accounts)
   const verifiedOfficialProfiles: ExecutiveSubjectProfile['verifiedOfficialProfiles'] = (
     partial.usernameChecks ?? []
   )
-    .filter((u) => u.status === 'found')
-    .slice(0, 8)
+    .filter((u) => u.status === 'found' && u.url && u.matchConfidence !== 'uncorrelated')
+    .slice(0, 12)
     .map((u) => ({
       platform: u.platform,
-      handle: `@${cleanTarget}`,
+      handle: u.handle || `@${cleanTarget}`,
       url: u.url,
       verified: true,
     }));
 
-  let executiveSummary = `${fullName} is an active public entity verified across open web registries and public telemetry.`;
-  if (biographicalSnippet) {
-    executiveSummary = biographicalSnippet.slice(0, 320);
-  }
+  let executiveSummary = biographicalSnippet
+    ? biographicalSnippet.slice(0, 320)
+    : `Evidence-backed intelligence profile for ${fullName}${hints?.preferredSite ? ` (scoped to ${hints.preferredSite})` : ''}. Only verified public telemetry and confirmed asset links are included below.`;
 
-  // 2. Enhance with Google Search Grounding if Gemini is available
+  // 2. Entity Resolution & Grounded Asset Extraction
   if (aiClient && (detectedType === 'username' || detectedType === 'domain' || detectedType === 'email')) {
     try {
-      const prompt = `You are FindMe's Senior Executive OSINT Analyst. Produce a strictly factual, verified Executive Subject Profile for: "${cleanTarget}" (Type: ${detectedType}).
-Adhere strictly to public OSINT sources (Wikipedia, SEC EDGAR filings, Forbes/Bloomberg Billionaires Index, company registries, and verified public profiles). Never invent private data.
+      const threatContext =
+        partial.threatIntel && partial.threatIntel.matches.length > 0
+          ? `CRITICAL THREAT INTEL HITS: ${partial.threatIntel.matches.map((m) => `${m.ioc} matched ${m.feedSource} (${m.malwareFamily || m.threatType})`).join('; ')}`
+          : 'Threat Intel Feed Status: 0 active malware/C2 matches across live repositories.';
+      const corroboratedList = verifiedOfficialProfiles
+        .map((p) => `${p.platform} (${p.handle}): ${p.url}`)
+        .join('; ');
+      const prompt = `You are a Senior Entity Resolution & OSINT Analyst.
+Produce a strictly factual, noise-free intelligence profile for:
+- Primary Query / Handle: "${cleanTarget}" (Detected Type: ${detectedType})
+- Specified Target Name / Alias: ${hints?.targetName || 'Not specified'}
+- Specified Known IP Address: ${hints?.ipAddress || 'Not specified'}
+- Specified Meta & Social Handles: ${hints?.metaUsernames?.length ? hints.metaUsernames.join(', ') : 'Not specified'}
+- Specified Platform / Site Priority: ${hints?.preferredSite || 'Any verified public platform'}
+- Specified Location / Context Hint: ${hints?.locationHint || 'Not specified'}
+- Corroborated Subject Accounts Already Verified: ${corroboratedList || 'None yet — restrict search strictly to the filters above'}
+- Visual / Face Search Context: ${partial.faceIntel?.summary || 'None'}
+- ${threatContext}
+
+CRITICAL ANTI-CONFUSION & DISAMBIGUATION RULES:
+1. STRICT ENTITY LOCK: Lock ONLY onto the specific individual, brand, or organization consistent with ALL filter constraints above. NEVER mix homonyms, unrelated people sharing this username on other platforms, or random namesakes.
+2. NEVER SUBSTITUTE CELEBRITIES OR WIKIPEDIA FIGURES: If the constrained target (${hints?.preferredSite ? `on ${hints.preferredSite}` : 'this handle'}${hints?.locationHint ? ` in ${hints.locationHint}` : ''}) is NOT a well-known public figure, do NOT substitute a celebrity, athlete, politician, or Wikipedia entry sharing a similar name or handle! Report strictly on the filtered target or return null for unknown biographical fields.
+3. ZERO FABRICATION: NEVER guess or invent net worth, residence, companies, IP addresses, or roles. If a field (such as "estimatedNetWorthOrHoldings", "primaryResidenceOrBase", or "citizenshipOrOrigin") is NOT clearly verified for THIS exact constrained target, return null for that field!
+4. ASSET LINKAGE: List ONLY genuinely verified companies, subsidiaries, equity stakes, board roles, or registered assets tied to this exact target.
+5. VERIFIED PROFILES: List exact verified public URLs (especially on ${hints?.preferredSite || 'TikTok, WhatsApp, Instagram, Facebook, Threads, X, LinkedIn, GitHub, YouTube, and official domains'}) ONLY if confirmed to belong to this exact person.
+
 Return ONLY valid JSON matching this exact structure:
 {
-  "fullName": "Full legal or formal public name",
-  "vitalStatus": "Living / Active" or "Deceased" or "Active Organization",
-  "primaryResidenceOrBase": "Primary known city/state/country base (e.g. Austin, Texas, USA)",
-  "estimatedNetWorthOrHoldings": "Public wealth estimate or equity stakes (e.g. ~$200B–$350B+, Tesla & SpaceX equity)",
-  "citizenshipOrOrigin": "Citizenship, nationality, or country of origin",
-  "primaryRolesAndAffiliations": ["CEO of Tesla", "Founder & CEO of SpaceX", "Executive Chairman of X Corp"],
-  "executiveSummary": "2-3 concise factual sentences on who this subject is, key enterprises, and public stature.",
+  "fullName": "Exact public full name or organization name",
+  "vitalStatus": "Living / Active" | "Deceased" | "Active Organization",
+  "primaryResidenceOrBase": "Verified city/state/country base OR null if unknown",
+  "estimatedNetWorthOrHoldings": "Verified public net worth or major asset valuation OR null if private/unknown",
+  "citizenshipOrOrigin": "Verified nationality/origin OR null if unknown",
+  "primaryRolesAndAffiliations": ["Verified Role 1", "Verified Role 2"],
+  "executiveSummary": "2-3 concise, strictly factual intelligence sentences with zero speculation.",
   "keyHoldingsOrEnterprises": [
-    {"name": "Tesla, Inc.", "roleOrStake": "Chief Executive Officer & Equity Stakeholder", "filingOrIdentifier": "NASDAQ: TSLA"}
+    {"name": "Company / Asset Name", "roleOrStake": "Verified ownership, role, or relation", "filingOrIdentifier": "Ticker / LEI / CIK if applicable"}
+  ],
+  "verifiedOfficialProfiles": [
+    {"platform": "Platform Name", "handle": "@handle", "url": "https://..."}
   ]
 }`;
 
@@ -2067,7 +2286,12 @@ Return ONLY valid JSON matching this exact structure:
         const jsonMatch = rawAiText.match(/\{[\s\S]*\}/);
         if (jsonMatch) {
           const parsed = JSON.parse(jsonMatch[0]);
-          if (typeof parsed.fullName === 'string' && parsed.fullName.trim()) {
+          const isNullishPlaceholder = (v: unknown): boolean =>
+            typeof v !== 'string' ||
+            !v.trim() ||
+            /^(null|none|unknown|n\/a|not disclosed|not publicly known|unavailable)$/i.test(v.trim());
+
+          if (!isNullishPlaceholder(parsed.fullName)) {
             fullName = parsed.fullName.trim();
           }
           if (
@@ -2077,31 +2301,63 @@ Return ONLY valid JSON matching this exact structure:
           ) {
             vitalStatus = parsed.vitalStatus;
           }
-          if (typeof parsed.primaryResidenceOrBase === 'string' && parsed.primaryResidenceOrBase.trim()) {
+          if (!isNullishPlaceholder(parsed.primaryResidenceOrBase)) {
             primaryResidenceOrBase = parsed.primaryResidenceOrBase.trim();
           }
-          if (typeof parsed.estimatedNetWorthOrHoldings === 'string' && parsed.estimatedNetWorthOrHoldings.trim()) {
+          if (!isNullishPlaceholder(parsed.estimatedNetWorthOrHoldings)) {
             estimatedNetWorthOrHoldings = parsed.estimatedNetWorthOrHoldings.trim();
           }
-          if (typeof parsed.citizenshipOrOrigin === 'string' && parsed.citizenshipOrOrigin.trim()) {
+          if (!isNullishPlaceholder(parsed.citizenshipOrOrigin)) {
             citizenshipOrOrigin = parsed.citizenshipOrOrigin.trim();
           }
           if (Array.isArray(parsed.primaryRolesAndAffiliations) && parsed.primaryRolesAndAffiliations.length > 0) {
             primaryRolesAndAffiliations.unshift(
-              ...parsed.primaryRolesAndAffiliations.filter((r: unknown): r is string => typeof r === 'string' && Boolean(r.trim()))
+              ...parsed.primaryRolesAndAffiliations.filter(
+                (r: unknown): r is string => typeof r === 'string' && !isNullishPlaceholder(r)
+              )
             );
           }
-          if (typeof parsed.executiveSummary === 'string' && parsed.executiveSummary.trim()) {
+          if (!isNullishPlaceholder(parsed.executiveSummary)) {
             executiveSummary = parsed.executiveSummary.trim();
           }
           if (Array.isArray(parsed.keyHoldingsOrEnterprises) && parsed.keyHoldingsOrEnterprises.length > 0) {
             for (const h of parsed.keyHoldingsOrEnterprises) {
-              if (h && typeof h.name === 'string') {
-                if (!keyHoldingsOrEnterprises.some((existing) => existing.name.toLowerCase() === h.name.toLowerCase())) {
+              if (h && typeof h.name === 'string' && h.name.trim()) {
+                const hName = h.name.trim();
+                const hRole = typeof h.roleOrStake === 'string' && h.roleOrStake.trim() ? h.roleOrStake.trim() : 'Verified Asset / Enterprise';
+                const hFiling = typeof h.filingOrIdentifier === 'string' && h.filingOrIdentifier.trim() ? h.filingOrIdentifier.trim() : undefined;
+                if (!keyHoldingsOrEnterprises.some((existing) => existing.name.toLowerCase() === hName.toLowerCase())) {
                   keyHoldingsOrEnterprises.push({
-                    name: h.name,
-                    roleOrStake: typeof h.roleOrStake === 'string' ? h.roleOrStake : 'Public Holding',
-                    filingOrIdentifier: typeof h.filingOrIdentifier === 'string' ? h.filingOrIdentifier : undefined,
+                    name: hName,
+                    roleOrStake: hRole,
+                    filingOrIdentifier: hFiling,
+                  });
+                }
+                // Sync verified asset into businessAssets so Oracle & Nexus Graph display all linked assets inline
+                if (!businessAssets.some((b) => b.name.toLowerCase() === hName.toLowerCase())) {
+                  businessAssets.push({
+                    id: `asset-${hName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+                    name: hName,
+                    assetType: 'company',
+                    identifier: hFiling,
+                    roleOrRelation: hRole,
+                    source: 'Google Search Grounding / Public Filings',
+                    reliabilityTier: 'B2',
+                  });
+                }
+              }
+            }
+          }
+          if (Array.isArray(parsed.verifiedOfficialProfiles)) {
+            for (const vp of parsed.verifiedOfficialProfiles) {
+              if (vp && typeof vp.url === 'string' && /^https?:\/\//i.test(vp.url.trim())) {
+                const cleanUrl = vp.url.trim();
+                if (!verifiedOfficialProfiles.some((existing) => existing.url.toLowerCase() === cleanUrl.toLowerCase())) {
+                  verifiedOfficialProfiles.push({
+                    platform: typeof vp.platform === 'string' && vp.platform.trim() ? vp.platform.trim() : 'Verified Profile',
+                    handle: typeof vp.handle === 'string' && vp.handle.trim() ? vp.handle.trim() : `@${cleanTarget}`,
+                    url: cleanUrl,
+                    verified: true,
                   });
                 }
               }
@@ -2116,21 +2372,19 @@ Return ONLY valid JSON matching this exact structure:
   }
 
   // Deduplicate roles
-  const dedupedRoles = Array.from(new Set(primaryRolesAndAffiliations.filter(Boolean))).slice(0, 6);
+  const dedupedRoles = Array.from(new Set(primaryRolesAndAffiliations.filter(Boolean))).slice(0, 8);
 
   return {
     fullName,
     vitalStatus,
     primaryResidenceOrBase,
-    estimatedNetWorthOrHoldings:
-      estimatedNetWorthOrHoldings ||
-      (keyHoldingsOrEnterprises.length > 0 ? `${keyHoldingsOrEnterprises.length} public asset(s) indexed` : undefined),
+    estimatedNetWorthOrHoldings,
     citizenshipOrOrigin,
     primaryRolesAndAffiliations: dedupedRoles,
     executiveSummary,
     biographicalSnippet,
-    keyHoldingsOrEnterprises: keyHoldingsOrEnterprises.slice(0, 10),
-    verifiedOfficialProfiles,
+    keyHoldingsOrEnterprises: keyHoldingsOrEnterprises.slice(0, 12),
+    verifiedOfficialProfiles: verifiedOfficialProfiles.slice(0, 12),
     confidenceGrade,
   };
 }

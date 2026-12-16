@@ -393,10 +393,14 @@ export interface ImageForensicsResult {
   width?: number;
   height?: number;
   exifTags: Array<{tag: string; value: string}>;
+  geotagStatus?: 'gps_verified' | 'no_geotag';
+  captureTimestamp?: string;
   gps?: {
     lat: number;
     lng: number;
     altitude?: number;
+    bearing?: number;
+    accuracyMeters?: number;
   };
 }
 
@@ -437,8 +441,30 @@ export async function inspectImageFileClient(file: File): Promise<ImageForensics
     img.src = url;
   });
 
+  const normalizeClientExifDate = (raw: string): string | undefined => {
+    const trimmed = raw.trim().replace(/\0/g, '');
+    if (!trimmed) return undefined;
+    const exifMatch = trimmed.match(/^(\d{4}):(\d{2}):(\d{2})(?:[ T](\d{2}):(\d{2}):(\d{2}))?/);
+    if (exifMatch) {
+      const datePart = `${exifMatch[1]}-${exifMatch[2]}-${exifMatch[3]}`;
+      const timePart = exifMatch[4] ? `T${exifMatch[4]}:${exifMatch[5]}:${exifMatch[6]}Z` : 'T00:00:00Z';
+      return `${datePart}${timePart}`;
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isNaN(parsed) ? undefined : new Date(parsed).toISOString();
+  };
+
   const exifTags: Array<{tag: string; value: string}> = [];
-  let gps: {lat: number; lng: number; altitude?: number} | undefined;
+  let gps:
+    | {
+        lat: number;
+        lng: number;
+        altitude?: number;
+        bearing?: number;
+        accuracyMeters?: number;
+      }
+    | undefined;
+  let captureTimestamp: string | undefined;
   const view = new DataView(buffer);
   const bytes = new Uint8Array(buffer);
   const readAsciiSlice = (start: number, len: number): string => {
@@ -492,6 +518,11 @@ export async function inspectImageFileClient(file: File): Promise<ImageForensics
       lngDms: number[] | null;
       altitude?: number;
       altRef?: number;
+      gpsDate?: string;
+      gpsTimeHms?: number[] | null;
+      imgDirection?: number;
+      imgDirectionRef?: string;
+      hErrorMeters?: number;
     } = {
       latRef: 'N',
       lngRef: 'E',
@@ -525,6 +556,24 @@ export async function inspectImageFileClient(file: File): Promise<ImageForensics
           if (alt.length === 1 && Number.isFinite(alt[0])) {
             gpsRaw.altitude = Math.round(alt[0] * 10) / 10;
           }
+        } else if (tagId === 0x0007 && (fieldType === 5 || fieldType === 10) && count === 3) {
+          gpsRaw.gpsTimeHms = readRationals(entryOffset, 3);
+        } else if (tagId === 0x0010 && fieldType === 2) {
+          const v = readAscii(entryOffset, count);
+          if (v) gpsRaw.imgDirectionRef = v.toUpperCase();
+        } else if (tagId === 0x0011 && (fieldType === 5 || fieldType === 10) && count === 1) {
+          const dir = readRationals(entryOffset, 1);
+          if (dir.length === 1 && Number.isFinite(dir[0]) && dir[0] >= 0 && dir[0] <= 360) {
+            gpsRaw.imgDirection = Math.round(dir[0] * 10) / 10;
+          }
+        } else if (tagId === 0x001d && fieldType === 2) {
+          const v = readAscii(entryOffset, count);
+          if (v) gpsRaw.gpsDate = v;
+        } else if (tagId === 0x001f && (fieldType === 5 || fieldType === 10) && count === 1) {
+          const err = readRationals(entryOffset, 1);
+          if (err.length === 1 && Number.isFinite(err[0]) && err[0] >= 0) {
+            gpsRaw.hErrorMeters = Math.round(err[0] * 10) / 10;
+          }
         }
       }
     };
@@ -557,6 +606,19 @@ export async function inspectImageFileClient(file: File): Promise<ImageForensics
     };
     readIfd(tiffStart + ifdOffset);
 
+    if (gpsRaw.gpsDate) {
+      const hms =
+        gpsRaw.gpsTimeHms && gpsRaw.gpsTimeHms.length === 3
+          ? ` ${gpsRaw.gpsTimeHms.map((n) => String(Math.floor(n)).padStart(2, '0')).join(':')}`
+          : '';
+      const combined = `${gpsRaw.gpsDate}${hms}`;
+      const normalizedGpsTs = normalizeClientExifDate(combined);
+      if (normalizedGpsTs && !captureTimestamp) captureTimestamp = normalizedGpsTs;
+      if (!exifTags.some((t) => t.tag === 'GPS Timestamp')) {
+        exifTags.push({tag: 'GPS Timestamp', value: `${combined} UTC`.trim()});
+      }
+    }
+
     if (
       gpsRaw.latDms &&
       gpsRaw.lngDms &&
@@ -580,7 +642,13 @@ export async function inspectImageFileClient(file: File): Promise<ImageForensics
               ? -Math.abs(gpsRaw.altitude)
               : gpsRaw.altitude
             : undefined;
-        gps = {lat, lng, ...(signedAlt !== undefined ? {altitude: signedAlt} : {})};
+        gps = {
+          lat,
+          lng,
+          ...(signedAlt !== undefined ? {altitude: signedAlt} : {}),
+          ...(gpsRaw.imgDirection !== undefined ? {bearing: gpsRaw.imgDirection} : {}),
+          ...(gpsRaw.hErrorMeters !== undefined ? {accuracyMeters: gpsRaw.hErrorMeters} : {}),
+        };
         if (!exifTags.some((t) => t.tag === 'GPS Coordinates')) {
           exifTags.push({
             tag: 'GPS Coordinates',
@@ -591,6 +659,18 @@ export async function inspectImageFileClient(file: File): Promise<ImageForensics
           exifTags.push({
             tag: 'GPS Altitude',
             value: `${signedAlt} m`,
+          });
+        }
+        if (gpsRaw.imgDirection !== undefined && !exifTags.some((t) => t.tag === 'GPS Bearing')) {
+          exifTags.push({
+            tag: 'GPS Bearing',
+            value: `${gpsRaw.imgDirection}° ${gpsRaw.imgDirectionRef || 'T'}`.trim(),
+          });
+        }
+        if (gpsRaw.hErrorMeters !== undefined && !exifTags.some((t) => t.tag === 'GPS Accuracy')) {
+          exifTags.push({
+            tag: 'GPS Accuracy',
+            value: `±${gpsRaw.hErrorMeters} m`,
           });
         }
       }
@@ -711,6 +791,20 @@ export async function inspectImageFileClient(file: File): Promise<ImageForensics
     }
   }
 
+  if (!captureTimestamp) {
+    const dtTag =
+      exifTags.find((t) => t.tag === 'DateTime Original')?.value ||
+      exifTags.find((t) => t.tag === 'Create Date')?.value ||
+      exifTags.find((t) => t.tag === 'Modify Date')?.value;
+    if (dtTag) captureTimestamp = normalizeClientExifDate(dtTag);
+  }
+  if (!captureTimestamp && xmpPacket) {
+    const xmpDt =
+      xmpPacket.match(/(?:exif:GPSDateTime|xmp:CreateDate|photoshop:DateCreated)\s*=\s*["']([^"']+)["']/i)?.[1] ??
+      xmpPacket.match(/<(?:exif:GPSDateTime|xmp:CreateDate|photoshop:DateCreated)>\s*([^<]+?)\s*<\/(?:exif:GPSDateTime|xmp:CreateDate|photoshop:DateCreated)>/i)?.[1];
+    if (xmpDt) captureTimestamp = normalizeClientExifDate(xmpDt);
+  }
+
   return {
     fileName: file.name,
     sizeBytes: file.size,
@@ -719,6 +813,8 @@ export async function inspectImageFileClient(file: File): Promise<ImageForensics
     width: dimensions.width,
     height: dimensions.height,
     exifTags,
+    geotagStatus: gps ? 'gps_verified' : 'no_geotag',
+    ...(captureTimestamp ? {captureTimestamp} : {}),
     gps,
   };
 }
@@ -769,6 +865,31 @@ function appendInvestigationSection(lines: string[], res: InvestigationResult, i
       `- **Bot Probability**: ${ta.botProbability}%`,
       `- **Autonomous Defense Action**: ${ta.autonomousActionRecommended}`,
       `- **Key Risk Indicators**: ${ta.indicators.join('; ')}`
+    );
+  }
+
+  if (res.threatIntel) {
+    lines.push(
+      ``,
+      `### Live Threat Intelligence & Malware Repository Correlation`,
+      `- **Correlated IOCs**: ${res.threatIntel.correlatedIocs.length}`,
+      `- **Active Malware/C2 Hits**: ${res.threatIntel.activeMalwareMatches} · **CISA KEV Matches**: ${res.threatIntel.cisaKevMatches}`,
+      ...(res.threatIntel.matches.length > 0
+        ? res.threatIntel.matches.map(
+            (m) =>
+              `  - [${m.severity.toUpperCase()}] \`${m.ioc}\` (${m.feedSource}) — ${m.malwareFamily || m.threatType} (${m.confidence}% confidence)`
+          )
+        : [`  - Clean across ${res.threatIntel.feedsChecked.filter((f) => f.status !== 'unavailable').length} live repositories`])
+    );
+  }
+
+  if (res.autonomousLog && res.autonomousLog.length > 0) {
+    lines.push(
+      ``,
+      `### Autonomous Execution Hops`,
+      ...res.autonomousLog.map(
+        (h) => `- **Hop ${h.hop} (${h.action})**: \`${h.target}\` -> ${h.findings}`
+      )
     );
   }
 
@@ -1875,7 +1996,26 @@ export function exportDossierHtmlReport(
         ${res.macIntel ? `<div class="box"><div class="box-label">MAC Vendor &amp; BSSID Geo</div><div class="box-val">${htmlEscape(res.macIntel.vendor || res.macIntel.assignmentType)}${res.macIntel.bssidLocations[0] ? ` · ${res.macIntel.bssidLocations[0].latitude.toFixed(5)}, ${res.macIntel.bssidLocations[0].longitude.toFixed(5)}` : ''}</div></div>` : ''}
         ${res.httpSurface ? `<div class="box"><div class="box-label">HTTP Surface</div><div class="box-val">HTTP ${res.httpSurface.statusCode}${res.httpSurface.server ? ` · ${htmlEscape(res.httpSurface.server)}` : ''}${res.httpSurface.technologies.length ? ` · ${htmlEscape(res.httpSurface.technologies.slice(0, 4).join(', '))}` : ''}</div></div>` : ''}
         ${res.hashIntel ? `<div class="box"><div class="box-label">File Hash Intel</div><div class="box-val mono">${htmlEscape(res.hashIntel.possibleTypes.join('/'))} · Entropy ${res.hashIntel.entropy.toFixed(2)}${res.hashIntel.knownFile?.fileName ? ` · ${htmlEscape(res.hashIntel.knownFile.fileName)}` : ''}</div></div>` : ''}
+        ${res.threatIntel ? `<div class="box"><div class="box-label">Threat Intel Feeds</div><div class="box-val">${res.threatIntel.matches.length > 0 ? `${res.threatIntel.matches.length} Malware/KEV Hit(s)` : `Clean (${res.threatIntel.correlatedIocs.length} IOCs swept)`}</div></div>` : ''}
       </div>
+
+      ${res.threatIntel && res.threatIntel.matches.length > 0 ? `
+        <h3>Live Threat Intelligence IOC Matches (${res.threatIntel.matches.length})</h3>
+        <table>
+          <thead><tr><th>Severity</th><th>IOC</th><th>Feed Source</th><th>Threat / Malware Family</th><th>Confidence</th></tr></thead>
+          <tbody>
+            ${res.threatIntel.matches.map((m) => `
+              <tr>
+                <td class="status-match">${htmlEscape(m.severity.toUpperCase())}</td>
+                <td class="mono">${htmlEscape(m.ioc)}</td>
+                <td>${htmlEscape(m.feedSource)}</td>
+                <td>${htmlEscape(m.malwareFamily || m.threatType)}</td>
+                <td class="mono">${m.confidence}%</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      ` : ''}
 
       ${res.ipOsint && res.ipOsint.locatorSources.length > 0 ? `
         <h3>Cross-Verified IP Locator Databases</h3>

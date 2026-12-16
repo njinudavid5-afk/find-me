@@ -20,7 +20,7 @@ import type {
   TargetType,
 } from '../types/osint';
 import {decryptTransportAes256, type SealedAesPayload} from '../utils/cryptoVault';
-import {OsintGoogleMap, type OsintMapMarker} from './OsintGoogleMap';
+import {OpenSourceMap, type OpenSourceMapMarker} from './OpenSourceMap';
 
 interface GlobalIntelViewProps {
   authSession: {
@@ -167,7 +167,7 @@ export const GlobalIntelView: React.FC<GlobalIntelViewProps> = ({
     }
   };
 
-  const mapMarkers = useMemo<OsintMapMarker[]>(() => {
+  const mapMarkers = useMemo<OpenSourceMapMarker[]>(() => {
     if (!data) return [];
     return data.items
       .filter((it) => typeof it.latitude === 'number' && typeof it.longitude === 'number')
@@ -310,7 +310,7 @@ export const GlobalIntelView: React.FC<GlobalIntelViewProps> = ({
           )}
 
           {mapMarkers.length > 0 && (
-            <OsintGoogleMap
+            <OpenSourceMap
               markers={mapMarkers}
               zoom={4}
               heightClass="h-64"

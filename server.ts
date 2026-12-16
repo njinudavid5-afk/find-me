@@ -7,6 +7,8 @@ import {fileURLToPath} from 'node:url';
 import {GoogleGenAI, ThinkingLevel, Type} from '@google/genai';
 import express, {type Request, type Response} from 'express';
 import type {
+  ActivitySnapshot,
+  ActivityWatchTarget,
   DiscoveredSiteMatch,
   DnsRecordItem,
   EmailHeaderHopTrace,
@@ -15,10 +17,12 @@ import type {
   FileAnalysisResult,
   FileLocationClue,
   GeoIpSummary,
+  GeoOverwatchReport,
   GlobalSectorId,
   HashIntelSummary,
   HeaderTraceResponse,
   HttpSurfaceSummary,
+  ImageLandmarkClue,
   InvestigationEntity,
   InvestigationResult,
   IpLocatorSource,
@@ -35,10 +39,12 @@ import type {
   PlatformPresence,
   RdapSummary,
   ResolvedMailServerIp,
+  SearchTargetHints,
   SubdomainRecord,
   SubjectPortrait,
   TargetType,
   ThreatAssessment,
+  IpGeolocationLookupResult,
   MultiHopNode,
   TransactionIntel,
   UsernameLocationClue,
@@ -56,11 +62,53 @@ import {
   lookupBusinessAndAssetLinks,
   runGlobalSectorResearch,
 } from './server/pillars.ts';
+import {
+  correlateIocsWithThreatFeeds,
+  getLiveThreatFeedCatalog,
+} from './server/threatIntel.ts';
+import {
+  appendThreatIntelToEntitiesAndGraph,
+  executeAutonomousPivots,
+  extractPublicLocationFromProfileHtml,
+  extractPublicLocationFromText,
+  extractPublicPostLocationSignals,
+  extractSocialLinksFromHtml,
+  ingestHintFacePhoto,
+  type ExtractedSocialAnchor,
+  type ParsedMetaHandleSpec,
+  type PublicPostRecordInput,
+} from './server/nexusEngine.ts';
+import {
+  fetchNasaEonetHazards,
+  fetchNoaaWeatherAlerts,
+  fetchOpenMeteoWeather,
+  fetchUsgsEarthquakes,
+  getPublicEnvironmentBundle,
+  resolveTargetAnchorCoordinates,
+  runGeoOverwatch,
+} from './server/geoSentinel.ts';
+import {runActivityWatchCheck} from './server/activitySentinel.ts';
+import {geoEngine} from './server/geoEngine.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT || 3000);
+function readCliFlag(name: string): string | undefined {
+  const prefix = `--${name}=`;
+  for (let i = 0; i < process.argv.length; i += 1) {
+    const arg = process.argv[i];
+    if (arg.startsWith(prefix)) {
+      return arg.slice(prefix.length);
+    }
+    if (arg === `--${name}` && i + 1 < process.argv.length) {
+      return process.argv[i + 1];
+    }
+  }
+  return undefined;
+}
+
+const PORT = Number(readCliFlag('port') || process.env.PORT || 3000);
+const HOST = readCliFlag('host') || process.env.HOST || '0.0.0.0';
 const FETCH_TIMEOUT_MS = 7500;
 
 const DOMAIN_REGEX = /^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$/;
@@ -513,6 +561,102 @@ async function lookupGeoIp(ip: string): Promise<GeoIpSummary | undefined> {
     org: data.connection?.org,
     isp: data.connection?.isp,
     reverseDns,
+    attribution: 'IPWhois / Public DNS PTR Registry',
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+async function resolveTargetIpGeolocationSecure(rawQuery: string): Promise<IpGeolocationLookupResult> {
+  const trimmed = rawQuery.trim();
+  if (!trimmed || trimmed.length > 255) {
+    throw new Error('Provide a valid public IP address, domain, or URL.');
+  }
+
+  let resolvedIp = '';
+  let resolvedHost: string | undefined;
+  let attribution = 'Direct Public IP Geolocation (IPWhois / IPinfo / RDAP)';
+
+  if (net.isIP(trimmed) !== 0) {
+    if (isPrivateOrReservedIp(trimmed)) {
+      throw new Error('Private, loopback, or reserved IP ranges cannot be geolocated.');
+    }
+    resolvedIp = trimmed;
+  } else {
+    let host = trimmed.toLowerCase();
+    if (/^https?:\/\//i.test(trimmed)) {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('Only HTTP/HTTPS public host URLs are permitted.');
+      }
+      host = parsed.hostname.toLowerCase();
+    } else {
+      host = host.replace(/^@+/, '').split('/')[0].split(':')[0];
+    }
+
+    if (!DOMAIN_REGEX.test(host) || isBlockedHostname(host)) {
+      throw new Error('Hostname is invalid or belongs to a blocked/internal network.');
+    }
+
+    resolvedHost = host;
+    const [aRecords, aaaaRecords] = await Promise.all([
+      queryDoh(host, 'A'),
+      queryDoh(host, 'AAAA'),
+    ]);
+    const candidateIp = [...aRecords, ...aaaaRecords]
+      .map((r) => r.data.trim())
+      .find((ip) => net.isIP(ip) !== 0 && !isPrivateOrReservedIp(ip));
+
+    if (!candidateIp) {
+      throw new Error(`No public routable IP address resolved for ${host}.`);
+    }
+    resolvedIp = candidateIp;
+    attribution = `Public Infrastructure Host IP (${host})`;
+  }
+
+  const [geoSettled, rdapSettled] = await Promise.allSettled([
+    lookupGeoIp(resolvedIp),
+    lookupRdapIp(resolvedIp),
+  ]);
+
+  let geoIp: GeoIpSummary =
+    geoSettled.status === 'fulfilled' && geoSettled.value
+      ? geoSettled.value
+      : {ip: resolvedIp, attribution, updatedAt: new Date().toISOString()};
+
+  const rdap = rdapSettled.status === 'fulfilled' ? rdapSettled.value : undefined;
+  const ipOsint = await lookupIpOsint(resolvedIp, geoIp);
+
+  const ipinfoLoc = ipOsint?.locatorSources.find(
+    (s) => s.provider === 'IPinfo.io' && s.latitude !== undefined && s.longitude !== undefined
+  );
+  if (ipinfoLoc && (geoIp.latitude === undefined || geoIp.longitude === undefined)) {
+    geoIp = {
+      ...geoIp,
+      city: geoIp.city ?? ipinfoLoc.city,
+      region: geoIp.region ?? ipinfoLoc.region,
+      country: geoIp.country ?? ipinfoLoc.country,
+      latitude: ipinfoLoc.latitude,
+      longitude: ipinfoLoc.longitude,
+      org: geoIp.org ?? ipinfoLoc.org,
+    };
+  }
+
+  geoIp = {
+    ...geoIp,
+    resolvedHost: resolvedHost ?? geoIp.resolvedHost,
+    attribution,
+    updatedAt: new Date().toISOString(),
+  };
+
+  return {
+    query: trimmed,
+    resolvedIp,
+    resolvedHost,
+    attribution,
+    geoIp,
+    ipOsint,
+    rdap,
+    timestamp: new Date().toISOString(),
   };
 }
 
@@ -635,7 +779,10 @@ async function lookupIpOsint(ip: string, primaryGeoIp?: GeoIpSummary): Promise<I
   };
 }
 
-async function probeHttpSurface(targetUrl: string): Promise<HttpSurfaceSummary | undefined> {
+async function probeHttpSurface(
+  targetUrl: string,
+  outSocialAnchors?: ExtractedSocialAnchor[]
+): Promise<HttpSurfaceSummary | undefined> {
   let parsed: URL;
   try {
     parsed = new URL(targetUrl);
@@ -692,7 +839,7 @@ async function probeHttpSurface(targetUrl: string): Promise<HttpSurfaceSummary |
       const reader = res.body.getReader();
       let html = '';
       const decoder = new TextDecoder();
-      while (html.length < 24000) {
+      while (html.length < 48000) {
         const chunk = await reader.read();
         if (chunk.done) break;
         html += decoder.decode(chunk.value, {stream: true});
@@ -710,6 +857,10 @@ async function probeHttpSurface(targetUrl: string): Promise<HttpSurfaceSummary |
       if (/ng-version/i.test(html)) tech.add('Angular');
       if (/shopify/i.test(html)) tech.add('Shopify');
       if (/gtag\(|googletagmanager/i.test(html)) tech.add('Google Tag Manager');
+
+      if (outSocialAnchors) {
+        outSocialAnchors.push(...extractSocialLinksFromHtml(html));
+      }
     }
 
     return {
@@ -751,84 +902,20 @@ async function lookupWayback(target: string): Promise<WaybackSummary | undefined
   };
 }
 
-interface CheckUsernameIoItem {
-  id: string;
-  name: string;
-  category?: string;
-  status: 'taken' | 'available' | 'check_link' | 'invalid' | string;
-  profileUrl: string | null;
-  provider?: string;
-}
-
-interface CheckUsernameIoResponse {
-  username?: string;
-  totalPlatforms?: number;
-  results?: CheckUsernameIoItem[];
-}
-
-const CHECKUSERNAME_ALLOWED_CATEGORIES = new Set<PlatformPresence['category']>([
-  'Developer',
-  'Social',
-  'Gaming',
-  'Community',
-  'Identity',
-  'Video',
-  'Streaming',
-  'Chat',
-  'Professional',
-  'Creator',
-  'Publishing',
-  'Audio',
-  'Design',
-  'Tech',
-  'Fediverse',
-  'Security',
-]);
-
-const DIRECT_TO_CHECKUSERNAME_ID: Record<string, string> = {
-  GitHub: 'github',
-  GitLab: 'gitlab',
-  'Hacker News': 'hackernews',
-  Reddit: 'reddit',
-  'DEV Community': 'devto',
-  Keybase: 'keybase',
-  PyPI: 'pypi',
-  'npm Registry': 'npm',
-  'Docker Hub': 'dockerhub',
-  'Mastodon.social': 'mastodon',
-  YouTube: 'youtube',
-  Linktree: 'linktree',
-  Substack: 'sub_stack',
-  Steam: 'steam',
-  Instagram: 'instagram',
-};
-
-async function fetchCheckUsernameIo(encodedUsername: string): Promise<CheckUsernameIoItem[]> {
-  try {
-    const res = await fetch(`https://checkusername.io/api/social?username=${encodedUsername}`, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (compatible; FindMeOSINT/1.0)',
-        Referer: 'https://checkusername.io/',
-        Accept: 'application/json',
-      },
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
-    if (!res.ok) return [];
-    const data = (await res.json()) as CheckUsernameIoResponse;
-    return Array.isArray(data.results) ? data.results : [];
-  } catch {
-    return [];
-  }
-}
-
 async function lookupUsernamePlatforms(username: string): Promise<PlatformPresence[]> {
   if (!USERNAME_REGEX.test(username)) return [];
   const encoded = encodeURIComponent(username);
+  const crossLinkedAccounts: PlatformPresence[] = [];
 
-  const checkUsernamePromise = fetchCheckUsernameIo(encoded);
+  const pushCrossLink = (entry: PlatformPresence) => {
+    if (!/^https?:\/\//i.test(entry.url)) return;
+    if (!crossLinkedAccounts.some((c) => c.platform.toLowerCase() === entry.platform.toLowerCase())) {
+      crossLinkedAccounts.push(entry);
+    }
+  };
 
   const checks: Array<Promise<PlatformPresence>> = [
-    // GitHub
+    // GitHub (profile + top updated public repositories + Twitter/website cross-links)
     (async (): Promise<PlatformPresence> => {
       interface GhUser {
         login: string;
@@ -837,6 +924,7 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
         company?: string;
         location?: string;
         blog?: string;
+        twitter_username?: string;
         public_repos?: number;
         followers?: number;
         following?: number;
@@ -844,32 +932,109 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
         avatar_url?: string;
         html_url: string;
       }
+      interface GhRepo {
+        name?: string;
+        description?: string;
+        language?: string;
+        stargazers_count?: number;
+      }
       try {
-        const res = await fetch(`https://api.github.com/users/${encoded}`, {
-          headers: {'User-Agent': 'FindMe-OSINT-Workbench/1.0', Accept: 'application/vnd.github+json'},
-          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-        });
+        const [res, reposRes] = await Promise.all([
+          fetch(`https://api.github.com/users/${encoded}`, {
+            headers: {'User-Agent': 'FindMe-OSINT-Workbench/1.0', Accept: 'application/vnd.github+json'},
+            signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+          }),
+          fetch(`https://api.github.com/users/${encoded}/repos?sort=updated&per_page=3`, {
+            headers: {'User-Agent': 'FindMe-OSINT-Workbench/1.0', Accept: 'application/vnd.github+json'},
+            signal: AbortSignal.timeout(4500),
+          }).catch(() => null),
+        ]);
         if (res.status === 404) {
-          return {platform: 'GitHub', category: 'Developer', status: 'not_found', url: `https://github.com/${encoded}`};
+          return {platform: 'GitHub', category: 'Developer', status: 'not_found', handle: `@${username}`, url: `https://github.com/${encoded}`, provider: 'Direct API'};
         }
         if (res.status === 403 || res.status === 429) {
-          return {platform: 'GitHub', category: 'Developer', status: 'rate_limited', url: `https://github.com/${encoded}`};
+          return {platform: 'GitHub', category: 'Developer', status: 'rate_limited', handle: `@${username}`, url: `https://github.com/${encoded}`, provider: 'Direct API'};
         }
         if (!res.ok) {
-          return {platform: 'GitHub', category: 'Developer', status: 'error', url: `https://github.com/${encoded}`};
+          return {platform: 'GitHub', category: 'Developer', status: 'error', handle: `@${username}`, url: `https://github.com/${encoded}`, provider: 'Direct API'};
         }
         const data = (await res.json()) as GhUser;
+        const highlights: string[] = [];
+        if (reposRes && reposRes.ok) {
+          const repos = (await reposRes.json()) as GhRepo[];
+          if (Array.isArray(repos)) {
+            for (const r of repos.slice(0, 3)) {
+              if (!r?.name) continue;
+              const stats = [r.language, r.stargazers_count ? `${r.stargazers_count} stars` : ''].filter(Boolean).join(' · ');
+              highlights.push(stats ? `${r.name} (${stats})` : r.name);
+            }
+          }
+        }
+        const verifiedLinks: string[] = [];
+        if (data.blog && /^https?:\/\//i.test(data.blog)) verifiedLinks.push(data.blog);
+        if (data.twitter_username) {
+          const xUrl = `https://x.com/${encodeURIComponent(data.twitter_username)}`;
+          verifiedLinks.push(xUrl);
+          pushCrossLink({
+            platform: 'X',
+            category: 'Social',
+            status: 'found',
+            url: xUrl,
+            handle: `@${data.twitter_username}`,
+            displayName: data.name || data.twitter_username,
+            bio: `Linked directly from verified GitHub profile (@${data.login})`,
+            summary: `@${data.twitter_username} (linked on GitHub)`,
+            provider: 'GitHub Bio Cross-Link',
+            associatedFrom: `GitHub (@${data.login})`,
+            metadata: {
+              Handle: `@${data.twitter_username}`,
+              ...(data.name ? {Name: data.name} : {}),
+            },
+          });
+        }
+        for (const anchor of extractSocialLinksFromHtml([data.bio, data.blog].filter(Boolean).join('\n'))) {
+          verifiedLinks.push(anchor.url);
+          pushCrossLink({
+            platform: anchor.platform,
+            category: anchor.category,
+            status: 'found',
+            url: anchor.url,
+            handle: anchor.handle,
+            displayName: data.name || anchor.handle,
+            bio: `Associated social profile linked from GitHub (@${data.login})`,
+            summary: `Associated ${anchor.platform} profile (${anchor.handle || anchor.url})`,
+            provider: 'GitHub Bio Cross-Link',
+            associatedFrom: `GitHub (@${data.login})`,
+            metadata: anchor.handle ? {Handle: anchor.handle} : undefined,
+          });
+        }
+        const bioLoc = !data.location?.trim() ? extractPublicLocationFromText(data.bio) : null;
+        const ghLocLabel = data.location?.trim() || bioLoc?.locationLabel;
         return {
           platform: 'GitHub',
           category: 'Developer',
           status: 'found',
           url: data.html_url,
+          handle: `@${data.login}`,
+          displayName: data.name || data.login,
+          bio: data.bio || undefined,
+          highlights: highlights.length > 0 ? highlights : undefined,
+          verifiedLinks: verifiedLinks.length > 0 ? Array.from(new Set(verifiedLinks)).slice(0, 6) : undefined,
           avatarUrl: data.avatar_url,
-          summary: [data.name, data.bio, data.location].filter(Boolean).join(' · ') || 'Active GitHub profile',
+          summary: [data.name, data.bio, ghLocLabel].filter(Boolean).join(' · ') || 'Active GitHub profile',
+          provider: 'Verified API',
+          ...(ghLocLabel
+            ? {
+                locationLabel: ghLocLabel,
+                locationSource: data.location?.trim() ? 'Profile Location Field' : bioLoc!.locationSource,
+                locationPrecision: 'city_region' as const,
+              }
+            : {locationPrecision: 'private' as const}),
           metadata: {
+            Handle: `@${data.login}`,
             ...(data.name ? {Name: data.name} : {}),
             ...(data.company ? {Company: data.company} : {}),
-            ...(data.location ? {Location: data.location} : {}),
+            ...(ghLocLabel ? {Location: ghLocLabel} : {}),
             ...(data.blog ? {Website: data.blog} : {}),
             ...(data.bio ? {Bio: data.bio} : {}),
             Repos: data.public_repos ?? 0,
@@ -879,7 +1044,7 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
           },
         };
       } catch {
-        return {platform: 'GitHub', category: 'Developer', status: 'error', url: `https://github.com/${encoded}`};
+        return {platform: 'GitHub', category: 'Developer', status: 'error', handle: `@${username}`, url: `https://github.com/${encoded}`, provider: 'Direct API'};
       }
     })(),
 
@@ -898,11 +1063,11 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
           signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         });
         if (!res.ok) {
-          return {platform: 'GitLab', category: 'Developer', status: 'error', url: `https://gitlab.com/${encoded}`};
+          return {platform: 'GitLab', category: 'Developer', status: 'error', handle: `@${username}`, url: `https://gitlab.com/${encoded}`, provider: 'Direct API'};
         }
         const users = (await res.json()) as GlUser[];
         if (!Array.isArray(users) || users.length === 0) {
-          return {platform: 'GitLab', category: 'Developer', status: 'not_found', url: `https://gitlab.com/${encoded}`};
+          return {platform: 'GitLab', category: 'Developer', status: 'not_found', handle: `@${username}`, url: `https://gitlab.com/${encoded}`, provider: 'Direct API'};
         }
         const u = users[0];
         return {
@@ -910,14 +1075,18 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
           category: 'Developer',
           status: 'found',
           url: u.web_url,
+          handle: `@${u.username}`,
+          displayName: u.name || u.username,
           avatarUrl: u.avatar_url,
           summary: u.name ? `${u.name} (${u.state ?? 'active'})` : 'Active GitLab account',
+          provider: 'Verified API',
           metadata: {
+            Handle: `@${u.username}`,
             ...(u.name ? {Name: u.name} : {}),
           },
         };
       } catch {
-        return {platform: 'GitLab', category: 'Developer', status: 'error', url: `https://gitlab.com/${encoded}`};
+        return {platform: 'GitLab', category: 'Developer', status: 'error', handle: `@${username}`, url: `https://gitlab.com/${encoded}`, provider: 'Direct API'};
       }
     })(),
 
@@ -934,28 +1103,46 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
           signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         });
         if (!res.ok) {
-          return {platform: 'Hacker News', category: 'Community', status: 'error', url: `https://news.ycombinator.com/user?id=${encoded}`};
+          return {platform: 'Hacker News', category: 'Community', status: 'error', handle: username, url: `https://news.ycombinator.com/user?id=${encoded}`, provider: 'Direct API'};
         }
         const data = (await res.json()) as HnUser | null;
         if (!data) {
-          return {platform: 'Hacker News', category: 'Community', status: 'not_found', url: `https://news.ycombinator.com/user?id=${encoded}`};
+          return {platform: 'Hacker News', category: 'Community', status: 'not_found', handle: username, url: `https://news.ycombinator.com/user?id=${encoded}`, provider: 'Direct API'};
         }
+        const cleanAbout = data.about
+          ? data.about.replace(/<[^>]+>/g, ' ').replace(/&#x2F;/g, '/').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim()
+          : '';
+        const hnLoc = extractPublicLocationFromText(cleanAbout);
         return {
           platform: 'Hacker News',
           category: 'Community',
           status: 'found',
           url: `https://news.ycombinator.com/user?id=${encoded}`,
+          handle: data.id,
+          displayName: data.id,
+          bio: cleanAbout || undefined,
           summary: `Karma ${data.karma ?? 0}${data.created ? ` · Joined ${new Date(data.created * 1000).toISOString().slice(0, 10)}` : ''}`,
+          provider: 'Verified API',
+          ...(hnLoc
+            ? {
+                locationLabel: hnLoc.locationLabel,
+                locationSource: hnLoc.locationSource,
+                locationPrecision: hnLoc.locationPrecision,
+              }
+            : {locationPrecision: 'private' as const}),
           metadata: {
+            Handle: data.id,
             Karma: data.karma ?? 0,
+            ...(hnLoc ? {Location: hnLoc.locationLabel} : {}),
+            ...(data.created ? {Joined: new Date(data.created * 1000).toISOString().slice(0, 10)} : {}),
           },
         };
       } catch {
-        return {platform: 'Hacker News', category: 'Community', status: 'error', url: `https://news.ycombinator.com/user?id=${encoded}`};
+        return {platform: 'Hacker News', category: 'Community', status: 'error', handle: username, url: `https://news.ycombinator.com/user?id=${encoded}`, provider: 'Direct API'};
       }
     })(),
 
-    // Reddit
+    // Reddit (profile bio + recent public submissions + dated public post location signals)
     (async (): Promise<PlatformPresence> => {
       interface RedditAbout {
         data?: {
@@ -964,45 +1151,177 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
           created_utc?: number;
           icon_img?: string;
           is_suspended?: boolean;
+          subreddit?: {title?: string; public_description?: string};
+        };
+      }
+      interface RedditSubmitted {
+        data?: {
+          children?: Array<{
+            data?: {
+              title?: string;
+              selftext?: string;
+              subreddit_name_prefixed?: string;
+              created_utc?: number;
+              permalink?: string;
+            };
+          }>;
         };
       }
       try {
-        const res = await fetch(`https://www.reddit.com/user/${encoded}/about.json`, {
-          headers: {'User-Agent': 'FindMe-OSINT-Workbench/1.0'},
-          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-        });
+        const [res, subRes] = await Promise.all([
+          fetch(`https://www.reddit.com/user/${encoded}/about.json`, {
+            headers: {'User-Agent': 'FindMe-OSINT-Workbench/1.0'},
+            signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+          }),
+          fetch(`https://www.reddit.com/user/${encoded}/submitted.json?limit=6`, {
+            headers: {'User-Agent': 'FindMe-OSINT-Workbench/1.0'},
+            signal: AbortSignal.timeout(4500),
+          }).catch(() => null),
+        ]);
         if (res.status === 404) {
-          return {platform: 'Reddit', category: 'Social', status: 'not_found', url: `https://www.reddit.com/user/${encoded}`};
+          return {platform: 'Reddit', category: 'Social', status: 'not_found', handle: `u/${username}`, url: `https://www.reddit.com/user/${encoded}`, provider: 'Direct API'};
         }
         if (res.status === 429 || res.status === 403) {
-          return {platform: 'Reddit', category: 'Social', status: 'rate_limited', url: `https://www.reddit.com/user/${encoded}`};
+          try {
+            const rssRes = await fetch(`https://www.reddit.com/user/${encoded}/.rss`, {
+              headers: {'User-Agent': 'web:findme-osint:v1.0.0 (by /u/findme_research)'},
+              signal: AbortSignal.timeout(4000),
+            });
+            if (rssRes.status === 404) {
+              return {platform: 'Reddit', category: 'Social', status: 'not_found', handle: `u/${username}`, url: `https://www.reddit.com/user/${encoded}`, provider: 'Direct RSS'};
+            }
+            if (rssRes.ok) {
+              const xml = await rssRes.text();
+              const entries = [...xml.matchAll(/<entry>([\s\S]*?)<\/entry>/gi)].slice(0, 3);
+              const highlights = entries
+                .map((m) => m[1].match(/<title>([^<]+)<\/title>/i)?.[1]?.trim())
+                .filter((t): t is string => Boolean(t));
+              return {
+                platform: 'Reddit',
+                category: 'Social',
+                status: 'found',
+                url: `https://www.reddit.com/user/${encoded}`,
+                handle: `u/${username}`,
+                displayName: `u/${username}`,
+                highlights: highlights.length > 0 ? highlights : undefined,
+                summary: highlights[0] || `Active Reddit profile (u/${username})`,
+                provider: 'Verified RSS Feed',
+                metadata: {Handle: `u/${username}`},
+              };
+            }
+          } catch {
+            // fall through to rate_limited
+          }
+          return {
+            platform: 'Reddit',
+            category: 'Social',
+            status: 'rate_limited',
+            handle: `u/${username}`,
+            url: `https://www.reddit.com/user/${encoded}`,
+            summary: `Reddit gated this check behind rate-limit/login wall — click Open Reddit to view u/${username}`,
+            provider: 'Direct API',
+          };
         }
         if (!res.ok) {
-          return {platform: 'Reddit', category: 'Social', status: 'error', url: `https://www.reddit.com/user/${encoded}`};
+          return {platform: 'Reddit', category: 'Social', status: 'error', handle: `u/${username}`, url: `https://www.reddit.com/user/${encoded}`, provider: 'Direct API'};
         }
         const body = (await res.json()) as RedditAbout;
         const d = body.data;
         if (!d) {
-          return {platform: 'Reddit', category: 'Social', status: 'not_found', url: `https://www.reddit.com/user/${encoded}`};
+          return {platform: 'Reddit', category: 'Social', status: 'not_found', handle: `u/${username}`, url: `https://www.reddit.com/user/${encoded}`, provider: 'Direct API'};
         }
+        const highlights: string[] = [];
+        const redditPosts: PublicPostRecordInput[] = [];
+        if (subRes && subRes.ok) {
+          const subBody = (await subRes.json()) as RedditSubmitted;
+          for (const child of subBody.data?.children?.slice(0, 6) ?? []) {
+            const pd = child.data;
+            if (!pd?.title) continue;
+            const dateStr = pd.created_utc ? new Date(pd.created_utc * 1000).toISOString().slice(0, 10) : undefined;
+            if (highlights.length < 3) {
+              highlights.push(
+                pd.subreddit_name_prefixed
+                  ? `[${pd.subreddit_name_prefixed}${dateStr ? ` · ${dateStr}` : ''}] ${pd.title}`
+                  : pd.title
+              );
+            }
+            redditPosts.push({
+              platform: 'Reddit',
+              text: [pd.title, pd.selftext].filter(Boolean).join(' — '),
+              publishedAt: pd.created_utc ? new Date(pd.created_utc * 1000).toISOString() : undefined,
+              evidenceUrl: pd.permalink ? `https://www.reddit.com${pd.permalink}` : `https://www.reddit.com/user/${encoded}`,
+              contextPrefix: pd.subreddit_name_prefixed ? `[${pd.subreddit_name_prefixed}]` : undefined,
+            });
+          }
+        }
+        const bio = d.subreddit?.public_description?.trim();
+        for (const anchor of extractSocialLinksFromHtml(bio || '')) {
+          pushCrossLink({
+            platform: anchor.platform,
+            category: anchor.category,
+            status: 'found',
+            url: anchor.url,
+            handle: anchor.handle,
+            displayName: d.subreddit?.title || anchor.handle,
+            bio: `Associated social profile linked in Reddit bio (u/${d.name || username})`,
+            summary: `Associated ${anchor.platform} profile (${anchor.handle || anchor.url})`,
+            provider: 'Reddit Bio Cross-Link',
+            associatedFrom: `Reddit (u/${d.name || username})`,
+            metadata: anchor.handle ? {Handle: anchor.handle} : undefined,
+          });
+        }
+        const publicPostClues = extractPublicPostLocationSignals(redditPosts);
+        const redditLoc =
+          (publicPostClues[0]
+            ? {
+                locationLabel: publicPostClues[0].locationText,
+                locationSource: 'Public Post Disclosure',
+                locationPrecision: (publicPostClues[0].latitude !== undefined ? 'exact_venue' : 'city_region') as
+                  | 'exact_venue'
+                  | 'city_region',
+                ...(publicPostClues[0].latitude !== undefined ? {latitude: publicPostClues[0].latitude} : {}),
+                ...(publicPostClues[0].longitude !== undefined ? {longitude: publicPostClues[0].longitude} : {}),
+              }
+            : null) ||
+          extractPublicLocationFromText(bio) ||
+          extractPublicLocationFromText(highlights.join('\n'));
         return {
           platform: 'Reddit',
           category: 'Social',
           status: 'found',
           url: `https://www.reddit.com/user/${encoded}`,
+          handle: `u/${d.name || username}`,
+          displayName: d.subreddit?.title || `u/${d.name || username}`,
+          bio: bio || undefined,
+          highlights: highlights.length > 0 ? highlights : undefined,
+          publicPostClues: publicPostClues.length > 0 ? publicPostClues : undefined,
+          avatarUrl: d.icon_img?.split('?')[0],
           summary: d.is_suspended
             ? 'Account suspended'
-            : `Total Karma ${d.total_karma ?? 0}${d.created_utc ? ` · Created ${new Date(d.created_utc * 1000).toISOString().slice(0, 10)}` : ''}`,
+            : bio || `Total Karma ${d.total_karma ?? 0}${d.created_utc ? ` · Created ${new Date(d.created_utc * 1000).toISOString().slice(0, 10)}` : ''}`,
+          provider: 'Verified API',
+          ...(redditLoc
+            ? {
+                locationLabel: redditLoc.locationLabel,
+                locationSource: redditLoc.locationSource,
+                locationPrecision: redditLoc.locationPrecision,
+                ...(redditLoc.latitude !== undefined ? {latitude: redditLoc.latitude} : {}),
+                ...(redditLoc.longitude !== undefined ? {longitude: redditLoc.longitude} : {}),
+              }
+            : {locationPrecision: 'private' as const}),
           metadata: {
+            Handle: `u/${d.name || username}`,
+            ...(redditLoc ? {Location: redditLoc.locationLabel} : {}),
             Karma: d.total_karma ?? 0,
+            ...(d.created_utc ? {Joined: new Date(d.created_utc * 1000).toISOString().slice(0, 10)} : {}),
           },
         };
       } catch {
-        return {platform: 'Reddit', category: 'Social', status: 'error', url: `https://www.reddit.com/user/${encoded}`};
+        return {platform: 'Reddit', category: 'Social', status: 'error', handle: `u/${username}`, url: `https://www.reddit.com/user/${encoded}`, provider: 'Direct API'};
       }
     })(),
 
-    // Dev.to
+    // Dev.to (resolves associated X/Twitter & GitHub profiles cleanly)
     (async (): Promise<PlatformPresence> => {
       interface DevToUser {
         username?: string;
@@ -1011,6 +1330,9 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
         location?: string;
         profile_image?: string;
         joined_at?: string;
+        website_url?: string;
+        twitter_username?: string;
+        github_username?: string;
       }
       try {
         const res = await fetch(`https://dev.to/api/users/by_username?url=${encoded}`, {
@@ -1018,41 +1340,99 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
           signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         });
         if (res.status === 404) {
-          return {platform: 'DEV Community', category: 'Community', status: 'not_found', url: `https://dev.to/${encoded}`};
+          return {platform: 'DEV Community', category: 'Community', status: 'not_found', handle: `@${username}`, url: `https://dev.to/${encoded}`, provider: 'Direct API'};
         }
         if (!res.ok) {
-          return {platform: 'DEV Community', category: 'Community', status: 'error', url: `https://dev.to/${encoded}`};
+          return {platform: 'DEV Community', category: 'Community', status: 'error', handle: `@${username}`, url: `https://dev.to/${encoded}`, provider: 'Direct API'};
         }
-        interface DevToUserExtended extends DevToUser {
-          website_url?: string;
+        const dev = (await res.json()) as DevToUser;
+        const verifiedLinks: string[] = [];
+        if (dev.website_url && /^https?:\/\//i.test(dev.website_url)) verifiedLinks.push(dev.website_url);
+        if (dev.twitter_username) {
+          const xUrl = `https://x.com/${encodeURIComponent(dev.twitter_username)}`;
+          verifiedLinks.push(xUrl);
+          pushCrossLink({
+            platform: 'X',
+            category: 'Social',
+            status: 'found',
+            url: xUrl,
+            handle: `@${dev.twitter_username}`,
+            displayName: dev.name || dev.twitter_username,
+            bio: `Associated X profile linked on DEV Community (@${dev.username || username})`,
+            summary: `@${dev.twitter_username} (linked on DEV)`,
+            provider: 'DEV Cross-Link',
+            associatedFrom: `DEV Community (@${dev.username || username})`,
+            metadata: {Handle: `@${dev.twitter_username}`},
+          });
         }
-        const dev = (await res.json()) as DevToUserExtended;
+        if (dev.github_username) {
+          const ghUrl = `https://github.com/${encodeURIComponent(dev.github_username)}`;
+          verifiedLinks.push(ghUrl);
+          pushCrossLink({
+            platform: 'GitHub',
+            category: 'Developer',
+            status: 'found',
+            url: ghUrl,
+            handle: `@${dev.github_username}`,
+            displayName: dev.name || dev.github_username,
+            bio: `Associated GitHub profile linked on DEV Community (@${dev.username || username})`,
+            summary: `@${dev.github_username} (linked on DEV)`,
+            provider: 'DEV Cross-Link',
+            associatedFrom: `DEV Community (@${dev.username || username})`,
+            metadata: {Handle: `@${dev.github_username}`},
+          });
+        }
+        const devBioLoc = !dev.location?.trim() ? extractPublicLocationFromText(dev.summary) : null;
+        const devLocLabel = dev.location?.trim() || devBioLoc?.locationLabel;
         return {
           platform: 'DEV Community',
           category: 'Community',
           status: 'found',
           url: `https://dev.to/${encoded}`,
+          handle: `@${dev.username || username}`,
+          displayName: dev.name || dev.username || username,
+          bio: dev.summary || undefined,
+          verifiedLinks: verifiedLinks.length > 0 ? Array.from(new Set(verifiedLinks)) : undefined,
           avatarUrl: dev.profile_image,
-          summary: [dev.name, dev.location, dev.summary].filter(Boolean).join(' · ') || 'Active DEV profile',
+          summary: [dev.name, devLocLabel, dev.summary].filter(Boolean).join(' · ') || 'Active DEV profile',
+          provider: 'Verified API',
+          ...(devLocLabel
+            ? {
+                locationLabel: devLocLabel,
+                locationSource: dev.location?.trim() ? 'Profile Location Field' : devBioLoc!.locationSource,
+                locationPrecision: 'city_region' as const,
+              }
+            : {locationPrecision: 'private' as const}),
           metadata: {
+            Handle: `@${dev.username || username}`,
             ...(dev.name ? {Name: dev.name} : {}),
-            ...(dev.location ? {Location: dev.location} : {}),
+            ...(devLocLabel ? {Location: devLocLabel} : {}),
             ...(dev.website_url ? {Website: dev.website_url} : {}),
             ...(dev.summary ? {Bio: dev.summary} : {}),
+            ...(dev.joined_at ? {Joined: dev.joined_at} : {}),
           },
         };
       } catch {
-        return {platform: 'DEV Community', category: 'Community', status: 'error', url: `https://dev.to/${encoded}`};
+        return {platform: 'DEV Community', category: 'Community', status: 'error', handle: `@${username}`, url: `https://dev.to/${encoded}`, provider: 'Direct API'};
       }
     })(),
 
-    // Keybase
+    // Keybase (extracts cryptographic social proofs!)
     (async (): Promise<PlatformPresence> => {
       interface KeybaseResp {
         them?: Array<{
           id?: string;
           basics?: {username?: string};
           profile?: {full_name?: string; location?: string; bio?: string};
+          pictures?: {primary?: {url?: string}};
+          proofs_summary?: {
+            all?: Array<{
+              proof_type?: string;
+              nametag?: string;
+              service_url?: string;
+              human_url?: string;
+            }>;
+          };
         } | null>;
       }
       try {
@@ -1061,27 +1441,107 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
           signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         });
         if (!res.ok) {
-          return {platform: 'Keybase', category: 'Identity', status: 'error', url: `https://keybase.io/${encoded}`};
+          return {platform: 'Keybase', category: 'Identity', status: 'error', handle: username, url: `https://keybase.io/${encoded}`, provider: 'Direct API'};
         }
         const data = (await res.json()) as KeybaseResp;
         const user = data.them?.[0];
         if (!user) {
-          return {platform: 'Keybase', category: 'Identity', status: 'not_found', url: `https://keybase.io/${encoded}`};
+          return {platform: 'Keybase', category: 'Identity', status: 'not_found', handle: username, url: `https://keybase.io/${encoded}`, provider: 'Direct API'};
         }
+        const proofLinks: string[] = [];
+        const highlights: string[] = [];
+        for (const proof of user.proofs_summary?.all ?? []) {
+          const pType = (proof.proof_type || '').toLowerCase();
+          const url = proof.service_url || proof.human_url || '';
+          if (url && /^https?:\/\//i.test(url)) proofLinks.push(url);
+          if (pType && proof.nametag) {
+            highlights.push(`Verified ${pType}: ${proof.nametag}`);
+          }
+          if (pType === 'twitter' && proof.nametag && url) {
+            pushCrossLink({
+              platform: 'X',
+              category: 'Social',
+              status: 'found',
+              url,
+              handle: `@${proof.nametag}`,
+              displayName: user.profile?.full_name || proof.nametag,
+              bio: `Cryptographically proven via Keybase (${user.basics?.username || username})`,
+              provider: 'Keybase Cryptographic Proof',
+              associatedFrom: `Keybase (@${user.basics?.username || username})`,
+              metadata: {Handle: `@${proof.nametag}`},
+            });
+          } else if (pType === 'reddit' && proof.nametag && url) {
+            pushCrossLink({
+              platform: 'Reddit',
+              category: 'Social',
+              status: 'found',
+              url,
+              handle: `u/${proof.nametag}`,
+              displayName: proof.nametag,
+              bio: `Cryptographically proven via Keybase (${user.basics?.username || username})`,
+              provider: 'Keybase Cryptographic Proof',
+              associatedFrom: `Keybase (@${user.basics?.username || username})`,
+              metadata: {Handle: `u/${proof.nametag}`},
+            });
+          } else if (pType === 'github' && proof.nametag && url) {
+            pushCrossLink({
+              platform: 'GitHub',
+              category: 'Developer',
+              status: 'found',
+              url,
+              handle: `@${proof.nametag}`,
+              displayName: user.profile?.full_name || proof.nametag,
+              bio: `Cryptographically proven via Keybase (${user.basics?.username || username})`,
+              provider: 'Keybase Cryptographic Proof',
+              associatedFrom: `Keybase (@${user.basics?.username || username})`,
+              metadata: {Handle: `@${proof.nametag}`},
+            });
+          } else if (pType === 'mastodon' && proof.nametag && url) {
+            pushCrossLink({
+              platform: 'Mastodon',
+              category: 'Social',
+              status: 'found',
+              url,
+              handle: `@${proof.nametag}`,
+              displayName: user.profile?.full_name || proof.nametag,
+              bio: `Cryptographically proven via Keybase (${user.basics?.username || username})`,
+              provider: 'Keybase Cryptographic Proof',
+              associatedFrom: `Keybase (@${user.basics?.username || username})`,
+              metadata: {Handle: `@${proof.nametag}`},
+            });
+          }
+        }
+        const kbBioLoc = !user.profile?.location?.trim() ? extractPublicLocationFromText(user.profile?.bio) : null;
+        const kbLocLabel = user.profile?.location?.trim() || kbBioLoc?.locationLabel;
         return {
           platform: 'Keybase',
           category: 'Identity',
           status: 'found',
           url: `https://keybase.io/${encoded}`,
-          summary: [user.profile?.full_name, user.profile?.location, user.profile?.bio].filter(Boolean).join(' · ') || 'Verified Keybase identity',
+          handle: user.basics?.username || username,
+          displayName: user.profile?.full_name || user.basics?.username || username,
+          bio: user.profile?.bio || undefined,
+          highlights: highlights.length > 0 ? highlights.slice(0, 4) : undefined,
+          verifiedLinks: proofLinks.length > 0 ? proofLinks.slice(0, 5) : undefined,
+          avatarUrl: user.pictures?.primary?.url,
+          summary: [user.profile?.full_name, kbLocLabel, user.profile?.bio].filter(Boolean).join(' · ') || 'Verified Keybase identity',
+          provider: 'Verified API',
+          ...(kbLocLabel
+            ? {
+                locationLabel: kbLocLabel,
+                locationSource: user.profile?.location?.trim() ? 'Profile Location Field' : kbBioLoc!.locationSource,
+                locationPrecision: 'city_region' as const,
+              }
+            : {locationPrecision: 'private' as const}),
           metadata: {
+            Handle: user.basics?.username || username,
             ...(user.profile?.full_name ? {Name: user.profile.full_name} : {}),
-            ...(user.profile?.location ? {Location: user.profile.location} : {}),
+            ...(kbLocLabel ? {Location: kbLocLabel} : {}),
             ...(user.profile?.bio ? {Bio: user.profile.bio} : {}),
           },
         };
       } catch {
-        return {platform: 'Keybase', category: 'Identity', status: 'error', url: `https://keybase.io/${encoded}`};
+        return {platform: 'Keybase', category: 'Identity', status: 'error', handle: username, url: `https://keybase.io/${encoded}`, provider: 'Direct API'};
       }
     })(),
 
@@ -1094,20 +1554,29 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
           signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         });
         if (res.status === 404) {
-          return {platform: 'PyPI', category: 'Developer', status: 'not_found', url: `https://pypi.org/user/${encoded}/`};
+          return {platform: 'PyPI', category: 'Developer', status: 'not_found', handle: username, url: `https://pypi.org/user/${encoded}/`, provider: 'Direct Probe'};
         }
         if (res.status === 200) {
           const html = await res.text();
           if (html.includes(`<title>Profile of ${username}`) || html.includes('author-profile')) {
-            return {platform: 'PyPI', category: 'Developer', status: 'found', url: `https://pypi.org/user/${encoded}/`, summary: 'Maintainer profile exists'};
+            return {
+              platform: 'PyPI',
+              category: 'Developer',
+              status: 'found',
+              handle: username,
+              displayName: username,
+              url: `https://pypi.org/user/${encoded}/`,
+              summary: 'Maintainer profile exists on Python Package Index',
+              provider: 'Direct Probe',
+            };
           }
           if (html.includes('Page Not Found')) {
-            return {platform: 'PyPI', category: 'Developer', status: 'not_found', url: `https://pypi.org/user/${encoded}/`};
+            return {platform: 'PyPI', category: 'Developer', status: 'not_found', handle: username, url: `https://pypi.org/user/${encoded}/`, provider: 'Direct Probe'};
           }
         }
-        return {platform: 'PyPI', category: 'Developer', status: 'rate_limited', url: `https://pypi.org/user/${encoded}/`};
+        return {platform: 'PyPI', category: 'Developer', status: 'rate_limited', handle: username, url: `https://pypi.org/user/${encoded}/`, provider: 'Direct Probe'};
       } catch {
-        return {platform: 'PyPI', category: 'Developer', status: 'error', url: `https://pypi.org/user/${encoded}/`};
+        return {platform: 'PyPI', category: 'Developer', status: 'error', handle: username, url: `https://pypi.org/user/${encoded}/`, provider: 'Direct Probe'};
       }
     })(),
 
@@ -1115,31 +1584,40 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
     (async (): Promise<PlatformPresence> => {
       interface NpmSearch {
         total?: number;
+        objects?: Array<{package?: {name?: string; description?: string}}>;
       }
       try {
-        const res = await fetch(`https://registry.npmjs.org/-/v1/search?text=maintainer:${encoded}&size=1`, {
+        const res = await fetch(`https://registry.npmjs.org/-/v1/search?text=maintainer:${encoded}&size=3`, {
           headers: {'User-Agent': 'FindMe-OSINT-Workbench/1.0'},
           signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         });
         if (!res.ok) {
-          return {platform: 'npm Registry', category: 'Developer', status: 'error', url: `https://www.npmjs.com/~${encoded}`};
+          return {platform: 'npm Registry', category: 'Developer', status: 'error', handle: `~${username}`, url: `https://www.npmjs.com/~${encoded}`, provider: 'Direct API'};
         }
         const data = (await res.json()) as NpmSearch;
         if ((data.total ?? 0) > 0) {
+          const highlights = (data.objects ?? [])
+            .map((o) => o.package?.name)
+            .filter((n): n is string => Boolean(n));
           return {
             platform: 'npm Registry',
             category: 'Developer',
             status: 'found',
+            handle: `~${username}`,
+            displayName: username,
+            highlights: highlights.length > 0 ? highlights : undefined,
             url: `https://www.npmjs.com/~${encoded}`,
             summary: `${data.total} published package(s)`,
+            provider: 'Verified API',
             metadata: {Packages: data.total ?? 0},
           };
         }
-        return {platform: 'npm Registry', category: 'Developer', status: 'not_found', url: `https://www.npmjs.com/~${encoded}`};
+        return {platform: 'npm Registry', category: 'Developer', status: 'not_found', handle: `~${username}`, url: `https://www.npmjs.com/~${encoded}`, provider: 'Verified API'};
       } catch {
-        return {platform: 'npm Registry', category: 'Developer', status: 'error', url: `https://www.npmjs.com/~${encoded}`};
+        return {platform: 'npm Registry', category: 'Developer', status: 'error', handle: `~${username}`, url: `https://www.npmjs.com/~${encoded}`, provider: 'Verified API'};
       }
     })(),
+
     // Codeberg
     (async (): Promise<PlatformPresence> => {
       interface CodebergUser {
@@ -1154,10 +1632,10 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
           signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         });
         if (res.status === 404) {
-          return {platform: 'Codeberg', category: 'Developer', status: 'not_found', url: `https://codeberg.org/${encoded}`};
+          return {platform: 'Codeberg', category: 'Developer', status: 'not_found', handle: `@${username}`, url: `https://codeberg.org/${encoded}`, provider: 'Direct API'};
         }
         if (!res.ok) {
-          return {platform: 'Codeberg', category: 'Developer', status: 'error', url: `https://codeberg.org/${encoded}`};
+          return {platform: 'Codeberg', category: 'Developer', status: 'error', handle: `@${username}`, url: `https://codeberg.org/${encoded}`, provider: 'Direct API'};
         }
         const data = (await res.json()) as CodebergUser;
         return {
@@ -1165,11 +1643,18 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
           category: 'Developer',
           status: 'found',
           url: `https://codeberg.org/${encoded}`,
+          handle: `@${data.login || username}`,
+          displayName: data.full_name || data.login || username,
           avatarUrl: data.avatar_url,
           summary: [data.full_name, data.created ? `Joined ${data.created.slice(0, 10)}` : ''].filter(Boolean).join(' · ') || 'Active Codeberg user',
+          provider: 'Verified API',
+          metadata: {
+            ...(data.full_name ? {Name: data.full_name} : {}),
+            ...(data.created ? {Joined: data.created.slice(0, 10)} : {}),
+          },
         };
       } catch {
-        return {platform: 'Codeberg', category: 'Developer', status: 'error', url: `https://codeberg.org/${encoded}`};
+        return {platform: 'Codeberg', category: 'Developer', status: 'error', handle: `@${username}`, url: `https://codeberg.org/${encoded}`, provider: 'Direct API'};
       }
     })(),
 
@@ -1188,10 +1673,10 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
           signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         });
         if (res.status === 404) {
-          return {platform: 'Docker Hub', category: 'Developer', status: 'not_found', url: `https://hub.docker.com/u/${encoded}`};
+          return {platform: 'Docker Hub', category: 'Developer', status: 'not_found', handle: username, url: `https://hub.docker.com/u/${encoded}`, provider: 'Direct API'};
         }
         if (!res.ok) {
-          return {platform: 'Docker Hub', category: 'Developer', status: 'error', url: `https://hub.docker.com/u/${encoded}`};
+          return {platform: 'Docker Hub', category: 'Developer', status: 'error', handle: username, url: `https://hub.docker.com/u/${encoded}`, provider: 'Direct API'};
         }
         const data = (await res.json()) as DockerUser;
         return {
@@ -1199,21 +1684,34 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
           category: 'Developer',
           status: 'found',
           url: `https://hub.docker.com/u/${encoded}`,
+          handle: data.username || username,
+          displayName: data.full_name || data.username || username,
           avatarUrl: data.gravatar_url,
           summary: [data.full_name, data.location, data.date_joined ? `Joined ${data.date_joined.slice(0, 10)}` : ''].filter(Boolean).join(' · ') || 'Active Docker Hub profile',
+          provider: 'Verified API',
+          ...(data.location?.trim()
+            ? {
+                locationLabel: data.location.trim(),
+                locationSource: 'Profile Location Field',
+                locationPrecision: 'city_region' as const,
+              }
+            : {locationPrecision: 'private' as const}),
           metadata: {
             ...(data.full_name ? {Name: data.full_name} : {}),
             ...(data.location ? {Location: data.location} : {}),
+            ...(data.date_joined ? {Joined: data.date_joined.slice(0, 10)} : {}),
           },
         };
       } catch {
-        return {platform: 'Docker Hub', category: 'Developer', status: 'error', url: `https://hub.docker.com/u/${encoded}`};
+        return {platform: 'Docker Hub', category: 'Developer', status: 'error', handle: username, url: `https://hub.docker.com/u/${encoded}`, provider: 'Direct API'};
       }
     })(),
 
-    // Mastodon.social
+    // Mastodon.social (profile fields + recent public statuses + outbound cross-links)
     (async (): Promise<PlatformPresence> => {
       interface MastodonUser {
+        id?: string;
+        acct?: string;
         display_name?: string;
         url?: string;
         avatar?: string;
@@ -1222,22 +1720,28 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
         statuses_count?: number;
         fields?: Array<{name?: string; value?: string}>;
       }
+      interface MastodonStatus {
+        created_at?: string;
+        url?: string;
+        content?: string;
+      }
       try {
         const res = await fetch(`https://mastodon.social/api/v1/accounts/lookup?acct=${encoded}`, {
           headers: {'User-Agent': 'FindMe-OSINT-Workbench/1.0'},
           signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         });
         if (res.status === 404) {
-          return {platform: 'Mastodon.social', category: 'Social', status: 'not_found', url: `https://mastodon.social/@${encoded}`};
+          return {platform: 'Mastodon.social', category: 'Social', status: 'not_found', handle: `@${username}`, url: `https://mastodon.social/@${encoded}`, provider: 'Direct API'};
         }
         if (!res.ok) {
-          return {platform: 'Mastodon.social', category: 'Social', status: 'error', url: `https://mastodon.social/@${encoded}`};
+          return {platform: 'Mastodon.social', category: 'Social', status: 'error', handle: `@${username}`, url: `https://mastodon.social/@${encoded}`, provider: 'Direct API'};
         }
         const data = (await res.json()) as MastodonUser;
         const stripHtml = (s?: string) => (s ? s.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() : '');
         const bioText = stripHtml(data.note);
         let fieldLocation = '';
         let fieldWebsite = '';
+        const verifiedLinks: string[] = [];
         for (const f of data.fields ?? []) {
           const fname = (f.name ?? '').toLowerCase();
           const fval = stripHtml(f.value);
@@ -1245,27 +1749,93 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
           if (!fieldLocation && /(location|city|country|based|from|place|where)/i.test(fname)) {
             fieldLocation = fval;
           }
-          if (!fieldWebsite && /^https?:\/\//i.test(fval)) {
-            fieldWebsite = fval;
+          if (/^https?:\/\//i.test(fval)) {
+            if (!fieldWebsite) fieldWebsite = fval;
+            verifiedLinks.push(fval);
           }
         }
+        for (const anchor of extractSocialLinksFromHtml([data.note, ...verifiedLinks].filter(Boolean).join('\n'))) {
+          pushCrossLink({
+            platform: anchor.platform,
+            category: anchor.category,
+            status: 'found',
+            url: anchor.url,
+            handle: anchor.handle,
+            displayName: data.display_name || anchor.handle,
+            bio: `Associated social profile linked on Mastodon (@${data.acct || username})`,
+            summary: `Associated ${anchor.platform} profile (${anchor.handle || anchor.url})`,
+            provider: 'Mastodon Cross-Link',
+            associatedFrom: `Mastodon (@${data.acct || username})`,
+            metadata: anchor.handle ? {Handle: anchor.handle} : undefined,
+          });
+        }
+        const highlights: string[] = [];
+        const mastodonPosts: PublicPostRecordInput[] = [];
+        if (data.id) {
+          try {
+            const stRes = await fetch(
+              `https://mastodon.social/api/v1/accounts/${encodeURIComponent(data.id)}/statuses?limit=5&exclude_replies=true`,
+              {headers: {'User-Agent': 'FindMe-OSINT-Workbench/1.0'}, signal: AbortSignal.timeout(4000)}
+            );
+            if (stRes.ok) {
+              const statuses = (await stRes.json()) as MastodonStatus[];
+              for (const st of Array.isArray(statuses) ? statuses.slice(0, 5) : []) {
+                const txt = stripHtml(st.content);
+                if (!txt) continue;
+                if (highlights.length < 3) {
+                  highlights.push(`${st.created_at ? `[${st.created_at.slice(0, 10)}] ` : ''}${txt.slice(0, 140)}`);
+                }
+                mastodonPosts.push({
+                  platform: 'Mastodon.social',
+                  text: txt,
+                  publishedAt: st.created_at,
+                  evidenceUrl: st.url || data.url || `https://mastodon.social/@${encoded}`,
+                });
+              }
+            }
+          } catch {
+            // non-fatal status fetch
+          }
+        }
+        const publicPostClues = extractPublicPostLocationSignals(mastodonPosts);
+        const mastodonBioLoc = !fieldLocation ? extractPublicLocationFromText(bioText) : null;
+        const mastodonLocLabel =
+          fieldLocation || mastodonBioLoc?.locationLabel || publicPostClues[0]?.locationText;
         return {
           platform: 'Mastodon.social',
           category: 'Social',
           status: 'found',
           url: data.url ?? `https://mastodon.social/@${encoded}`,
+          handle: `@${data.acct || username}`,
+          displayName: data.display_name || `@${username}`,
+          bio: bioText || undefined,
+          highlights: highlights.length > 0 ? highlights : undefined,
+          publicPostClues: publicPostClues.length > 0 ? publicPostClues : undefined,
+          verifiedLinks: verifiedLinks.length > 0 ? verifiedLinks : undefined,
           avatarUrl: data.avatar,
-          summary: [data.display_name, fieldLocation, `${data.followers_count ?? 0} followers`, `${data.statuses_count ?? 0} posts`].filter(Boolean).join(' · '),
+          summary: [data.display_name, mastodonLocLabel, `${data.followers_count ?? 0} followers`, `${data.statuses_count ?? 0} posts`].filter(Boolean).join(' · '),
+          provider: 'Verified API',
+          ...(mastodonLocLabel
+            ? {
+                locationLabel: mastodonLocLabel,
+                locationSource: fieldLocation
+                  ? 'Profile Metadata Field'
+                  : mastodonBioLoc?.locationSource || publicPostClues[0]?.source || 'Public Post',
+                locationPrecision: 'city_region' as const,
+              }
+            : {locationPrecision: 'private' as const}),
           metadata: {
+            Handle: `@${data.acct || username}`,
             ...(data.display_name ? {Name: data.display_name} : {}),
-            ...(fieldLocation ? {Location: fieldLocation} : {}),
+            ...(mastodonLocLabel ? {Location: mastodonLocLabel} : {}),
             ...(fieldWebsite ? {Website: fieldWebsite} : {}),
             ...(bioText ? {Bio: bioText.slice(0, 220)} : {}),
             Followers: data.followers_count ?? 0,
+            Posts: data.statuses_count ?? 0,
           },
         };
       } catch {
-        return {platform: 'Mastodon.social', category: 'Social', status: 'error', url: `https://mastodon.social/@${encoded}`};
+        return {platform: 'Mastodon.social', category: 'Social', status: 'error', handle: `@${username}`, url: `https://mastodon.social/@${encoded}`, provider: 'Direct API'};
       }
     })(),
 
@@ -1282,26 +1852,40 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
           signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         });
         if (res.status === 404) {
-          return {platform: 'Lichess', category: 'Community', status: 'not_found', url: `https://lichess.org/@/${encoded}`};
+          return {platform: 'Lichess', category: 'Community', status: 'not_found', handle: username, url: `https://lichess.org/@/${encoded}`, provider: 'Direct API'};
         }
         if (!res.ok) {
-          return {platform: 'Lichess', category: 'Community', status: 'error', url: `https://lichess.org/@/${encoded}`};
+          return {platform: 'Lichess', category: 'Community', status: 'error', handle: username, url: `https://lichess.org/@/${encoded}`, provider: 'Direct API'};
         }
         const data = (await res.json()) as LichessUser;
         const locStr = [data.profile?.location, data.profile?.country].filter(Boolean).join(', ');
+        const lichessBioLoc = !locStr ? extractPublicLocationFromText(data.profile?.bio) : null;
+        const lichessLocLabel = locStr || lichessBioLoc?.locationLabel;
         return {
           platform: 'Lichess',
           category: 'Community',
           status: 'found',
           url: `https://lichess.org/@/${encoded}`,
-          summary: [locStr, data.count?.all !== undefined ? `${data.count.all} games` : 'Active Lichess account'].filter(Boolean).join(' · '),
+          handle: data.username || username,
+          displayName: data.username || username,
+          bio: data.profile?.bio?.trim() || undefined,
+          summary: [lichessLocLabel, data.count?.all !== undefined ? `${data.count.all} games` : 'Active Lichess account'].filter(Boolean).join(' · '),
+          provider: 'Verified API',
+          ...(lichessLocLabel
+            ? {
+                locationLabel: lichessLocLabel,
+                locationSource: locStr ? 'Profile Location Field' : lichessBioLoc!.locationSource,
+                locationPrecision: data.profile?.location ? ('city_region' as const) : ('country' as const),
+              }
+            : {locationPrecision: 'private' as const}),
           metadata: {
-            ...(locStr ? {Location: locStr} : {}),
+            ...(lichessLocLabel ? {Location: lichessLocLabel} : {}),
+            ...(data.count?.all !== undefined ? {Games: data.count.all} : {}),
             ...(data.profile?.bio ? {Bio: data.profile.bio.slice(0, 200)} : {}),
           },
         };
       } catch {
-        return {platform: 'Lichess', category: 'Community', status: 'error', url: `https://lichess.org/@/${encoded}`};
+        return {platform: 'Lichess', category: 'Community', status: 'error', handle: username, url: `https://lichess.org/@/${encoded}`, provider: 'Direct API'};
       }
     })(),
 
@@ -1320,10 +1904,10 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
           signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         });
         if (res.status === 404) {
-          return {platform: 'Chess.com', category: 'Community', status: 'not_found', url: `https://www.chess.com/member/${encoded}`};
+          return {platform: 'Chess.com', category: 'Community', status: 'not_found', handle: username, url: `https://www.chess.com/member/${encoded}`, provider: 'Direct API'};
         }
         if (!res.ok) {
-          return {platform: 'Chess.com', category: 'Community', status: 'error', url: `https://www.chess.com/member/${encoded}`};
+          return {platform: 'Chess.com', category: 'Community', status: 'error', handle: username, url: `https://www.chess.com/member/${encoded}`, provider: 'Direct API'};
         }
         const data = (await res.json()) as ChessUser;
         return {
@@ -1331,39 +1915,145 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
           category: 'Community',
           status: 'found',
           url: data.url ?? `https://www.chess.com/member/${encoded}`,
+          handle: data.username || username,
+          displayName: data.name || data.username || username,
           avatarUrl: data.avatar,
           summary: [data.name, data.followers !== undefined ? `${data.followers} followers` : ''].filter(Boolean).join(' · ') || 'Active Chess.com player',
+          provider: 'Verified API',
+          metadata: {
+            ...(data.name ? {Name: data.name} : {}),
+            ...(data.followers !== undefined ? {Followers: data.followers} : {}),
+          },
         };
       } catch {
-        return {platform: 'Chess.com', category: 'Community', status: 'error', url: `https://www.chess.com/member/${encoded}`};
-      }
-    })(),
-    // YouTube
-    (async (): Promise<PlatformPresence> => {
-      try {
-        const res = await fetch(`https://www.youtube.com/@${encoded}`, {
-          headers: {'User-Agent': 'Mozilla/5.0 (compatible; FindMeOSINT/1.0)'},
-          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-        });
-        if (res.status === 404) {
-          return {platform: 'YouTube', category: 'Social', status: 'not_found', url: `https://www.youtube.com/@${encoded}`};
-        }
-        if (!res.ok) {
-          return {platform: 'YouTube', category: 'Social', status: 'error', url: `https://www.youtube.com/@${encoded}`};
-        }
-        return {
-          platform: 'YouTube',
-          category: 'Social',
-          status: 'found',
-          url: `https://www.youtube.com/@${encoded}`,
-          summary: `Active YouTube channel (@${username})`,
-        };
-      } catch {
-        return {platform: 'YouTube', category: 'Social', status: 'error', url: `https://www.youtube.com/@${encoded}`};
+        return {platform: 'Chess.com', category: 'Community', status: 'error', handle: username, url: `https://www.chess.com/member/${encoded}`, provider: 'Direct API'};
       }
     })(),
 
-    // Linktree
+    // YouTube (parses channel title, description & avatar directly from HTML metadata)
+    (async (): Promise<PlatformPresence> => {
+      const ytUrl = `https://www.youtube.com/@${encoded}`;
+      try {
+        const res = await fetch(ytUrl, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)',
+            'Accept-Language': 'en-US,en;q=0.9',
+          },
+          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        });
+        if (res.status === 404) {
+          return {platform: 'YouTube', category: 'Video', status: 'not_found', handle: `@${username}`, url: ytUrl, provider: 'Direct Probe'};
+        }
+        if (!res.ok) {
+          return {platform: 'YouTube', category: 'Video', status: 'error', handle: `@${username}`, url: ytUrl, provider: 'Direct Probe'};
+        }
+        const html = (await res.text()).slice(0, 90000);
+        const ogTitle = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']{1,160})["']/i)?.[1]?.trim();
+        const ogDesc =
+          html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']{2,350})["']/i)?.[1]?.trim() ||
+          html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']{2,350})["']/i)?.[1]?.trim();
+        const ogImg = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)?.[1]?.trim();
+        if (!ogTitle || /^youtube$/i.test(ogTitle)) {
+          return {platform: 'YouTube', category: 'Video', status: 'not_found', handle: `@${username}`, url: ytUrl, provider: 'Direct Probe'};
+        }
+        const ytLoc = extractPublicLocationFromProfileHtml(html, ogDesc);
+        return {
+          platform: 'YouTube',
+          category: 'Video',
+          status: 'found',
+          url: ytUrl,
+          handle: `@${username}`,
+          displayName: ogTitle,
+          bio: ogDesc || undefined,
+          avatarUrl: ogImg && ogImg.startsWith('http') ? ogImg : undefined,
+          summary: ogDesc || `Active YouTube channel (${ogTitle})`,
+          provider: 'Direct Metadata Probe',
+          ...(ytLoc
+            ? {
+                locationLabel: ytLoc.locationLabel,
+                locationSource: ytLoc.locationSource,
+                locationPrecision: ytLoc.locationPrecision,
+                ...(ytLoc.latitude !== undefined ? {latitude: ytLoc.latitude} : {}),
+                ...(ytLoc.longitude !== undefined ? {longitude: ytLoc.longitude} : {}),
+              }
+            : {locationPrecision: 'private' as const}),
+          metadata: {
+            Handle: `@${username}`,
+            Name: ogTitle,
+            ...(ytLoc ? {Location: ytLoc.locationLabel} : {}),
+            ...(ogDesc ? {Bio: ogDesc.slice(0, 240)} : {}),
+          },
+        };
+      } catch {
+        return {platform: 'YouTube', category: 'Video', status: 'error', handle: `@${username}`, url: ytUrl, provider: 'Direct Probe'};
+      }
+    })(),
+
+    // Telegram (public t.me channel/user profile probe)
+    (async (): Promise<PlatformPresence> => {
+      const tgUrl = `https://t.me/${encoded}`;
+      try {
+        const res = await fetch(tgUrl, {
+          headers: {'User-Agent': 'Mozilla/5.0 (compatible; FindMeOSINT/1.0)'},
+          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        });
+        if (!res.ok) {
+          return {platform: 'Telegram', category: 'Chat', status: 'not_found', handle: `@${username}`, url: tgUrl, provider: 'Direct Probe'};
+        }
+        const html = (await res.text()).slice(0, 48000);
+        const tgTitle = html
+          .match(/<div class=["']tgme_page_title["'][^>]*>\s*<span[^>]*>([\s\S]*?)<\/span>/i)?.[1]
+          ?.replace(/<[^>]+>/g, '')
+          .trim();
+        const tgExtra = html
+          .match(/<div class=["']tgme_page_extra["'][^>]*>([\s\S]*?)<\/div>/i)?.[1]
+          ?.replace(/<[^>]+>/g, '')
+          .trim();
+        const tgDesc = html
+          .match(/<div class=["']tgme_page_description["'][^>]*>([\s\S]*?)<\/div>/i)?.[1]
+          ?.replace(/<[^>]+>/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const ogImg = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)?.[1]?.trim();
+
+        if (!tgTitle) {
+          return {platform: 'Telegram', category: 'Chat', status: 'not_found', handle: `@${username}`, url: tgUrl, provider: 'Direct Probe'};
+        }
+        const tgLoc = extractPublicLocationFromProfileHtml(html, tgDesc);
+        return {
+          platform: 'Telegram',
+          category: 'Chat',
+          status: 'found',
+          url: tgUrl,
+          handle: `@${username}`,
+          displayName: tgTitle,
+          bio: tgDesc || undefined,
+          avatarUrl: ogImg && ogImg.startsWith('http') ? ogImg : undefined,
+          summary: [tgTitle, tgExtra, tgDesc].filter(Boolean).join(' · '),
+          provider: 'Direct Probe',
+          ...(tgLoc
+            ? {
+                locationLabel: tgLoc.locationLabel,
+                locationSource: tgLoc.locationSource,
+                locationPrecision: tgLoc.locationPrecision,
+                ...(tgLoc.latitude !== undefined ? {latitude: tgLoc.latitude} : {}),
+                ...(tgLoc.longitude !== undefined ? {longitude: tgLoc.longitude} : {}),
+              }
+            : {locationPrecision: 'private' as const}),
+          metadata: {
+            Handle: `@${username}`,
+            Name: tgTitle,
+            ...(tgLoc ? {Location: tgLoc.locationLabel} : {}),
+            ...(tgExtra ? {Members: tgExtra} : {}),
+            ...(tgDesc ? {Bio: tgDesc.slice(0, 240)} : {}),
+          },
+        };
+      } catch {
+        return {platform: 'Telegram', category: 'Chat', status: 'error', handle: `@${username}`, url: tgUrl, provider: 'Direct Probe'};
+      }
+    })(),
+
+    // Linktree (also harvests outbound social links directly into in-app cards!)
     (async (): Promise<PlatformPresence> => {
       try {
         const res = await fetch(`https://linktr.ee/${encoded}`, {
@@ -1371,33 +2061,137 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
           signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         });
         if (res.status === 404) {
-          return {platform: 'Linktree', category: 'Social', status: 'not_found', url: `https://linktr.ee/${encoded}`};
+          return {platform: 'Linktree', category: 'Social', status: 'not_found', handle: `@${username}`, url: `https://linktr.ee/${encoded}`, provider: 'Direct Probe'};
         }
         if (!res.ok) {
-          return {platform: 'Linktree', category: 'Social', status: 'error', url: `https://linktr.ee/${encoded}`};
+          return {platform: 'Linktree', category: 'Social', status: 'error', handle: `@${username}`, url: `https://linktr.ee/${encoded}`, provider: 'Direct Probe'};
         }
-        const html = (await res.text()).slice(0, 48000);
+        const html = (await res.text()).slice(0, 80000);
         const titleMatch = html.match(/<title>([^<]{1,120})<\/title>/i)?.[1]?.trim();
         const descMatch =
           html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']{2,260})["']/i)?.[1]?.trim() ||
           html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']{2,260})["']/i)?.[1]?.trim();
+        const ogImg = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)?.[1]?.trim();
+        const cleanTitle = titleMatch?.replace(/\s*\|\s*Linktree.*$/i, '').trim();
+
+        const extracted = extractSocialLinksFromHtml(html);
+        const linkedUrls: string[] = [];
+        for (const anchor of extracted) {
+          linkedUrls.push(anchor.url);
+          pushCrossLink({
+            platform: anchor.platform,
+            category: anchor.category,
+            status: 'found',
+            url: anchor.url,
+            handle: anchor.handle,
+            displayName: cleanTitle || anchor.handle,
+            bio: `Linked directly from ${cleanTitle || `@${username}`}'s Linktree hub`,
+            summary: `Verified outbound link on Linktree (${anchor.handle || anchor.url})`,
+            provider: 'Linktree Cross-Link',
+            associatedFrom: `Linktree (@${username})`,
+            metadata: anchor.handle ? {Handle: anchor.handle} : undefined,
+          });
+        }
+
+        const ltLoc = extractPublicLocationFromProfileHtml(html, descMatch);
         return {
           platform: 'Linktree',
           category: 'Social',
           status: 'found',
           url: `https://linktr.ee/${encoded}`,
-          summary: descMatch || titleMatch || 'Public bio & link hub found',
+          handle: `@${username}`,
+          displayName: cleanTitle || `@${username}`,
+          bio: descMatch || undefined,
+          verifiedLinks: linkedUrls.length > 0 ? linkedUrls.slice(0, 6) : undefined,
+          avatarUrl: ogImg && ogImg.startsWith('http') ? ogImg : undefined,
+          summary: descMatch || cleanTitle || 'Public bio & link hub found',
+          provider: 'Direct Metadata Probe',
+          ...(ltLoc
+            ? {
+                locationLabel: ltLoc.locationLabel,
+                locationSource: ltLoc.locationSource,
+                locationPrecision: ltLoc.locationPrecision,
+                ...(ltLoc.latitude !== undefined ? {latitude: ltLoc.latitude} : {}),
+                ...(ltLoc.longitude !== undefined ? {longitude: ltLoc.longitude} : {}),
+              }
+            : {locationPrecision: 'private' as const}),
           metadata: {
-            ...(titleMatch ? {Name: titleMatch.replace(/\s*\|\s*Linktree.*$/i, '').trim()} : {}),
+            Handle: `@${username}`,
+            ...(cleanTitle ? {Name: cleanTitle} : {}),
+            ...(ltLoc ? {Location: ltLoc.locationLabel} : {}),
             ...(descMatch ? {Bio: descMatch} : {}),
           },
         };
       } catch {
-        return {platform: 'Linktree', category: 'Social', status: 'error', url: `https://linktr.ee/${encoded}`};
+        return {platform: 'Linktree', category: 'Social', status: 'error', handle: `@${username}`, url: `https://linktr.ee/${encoded}`, provider: 'Direct Probe'};
       }
     })(),
 
-    // Instagram public meta probe
+    // Threads & Instagram unified Meta public metadata probe
+    (async (): Promise<PlatformPresence> => {
+      const threadsUrl = `https://www.threads.net/@${encoded}`;
+      try {
+        const res = await fetch(threadsUrl, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)',
+            'Accept-Language': 'en-US,en;q=0.9',
+          },
+          signal: AbortSignal.timeout(5500),
+        });
+        if (res.status === 404) {
+          return {platform: 'Threads', category: 'Social', status: 'not_found', handle: `@${username}`, url: threadsUrl, provider: 'Direct Probe'};
+        }
+        if (!res.ok) {
+          return {platform: 'Threads', category: 'Social', status: 'rate_limited', handle: `@${username}`, url: threadsUrl, provider: 'Direct Probe'};
+        }
+        const html = (await res.text()).slice(0, 90000);
+        const ogTitle = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']{2,220})["']/i)?.[1]?.trim() || '';
+        const ogDesc =
+          html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']{2,400})["']/i)?.[1]?.trim() ||
+          html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']{2,400})["']/i)?.[1]?.trim() ||
+          '';
+        const ogImg = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)?.[1]?.trim();
+        const decodedTitle = ogTitle.replace(/&#064;/g, '@').replace(/&#x2022;|&bull;/g, '•').replace(/&amp;/g, '&');
+        const decodedDesc = ogDesc.replace(/&#064;/g, '@').replace(/&#x2022;|&bull;/g, '•').replace(/&amp;/g, '&');
+
+        if (!decodedTitle || /^threads(\s*[•|·-]\s*log\s*in)?$/i.test(decodedTitle)) {
+          return {platform: 'Threads', category: 'Social', status: 'not_found', handle: `@${username}`, url: threadsUrl, provider: 'Direct Probe'};
+        }
+        const cleanName = decodedTitle.replace(/\s*\(@[^)]+\).*$/i, '').trim();
+        const thLoc = extractPublicLocationFromProfileHtml(html, decodedDesc);
+        return {
+          platform: 'Threads',
+          category: 'Social',
+          status: 'found',
+          url: threadsUrl,
+          handle: `@${username}`,
+          displayName: cleanName || `@${username}`,
+          bio: decodedDesc || undefined,
+          avatarUrl: ogImg && ogImg.startsWith('http') ? ogImg : undefined,
+          summary: decodedDesc || decodedTitle,
+          provider: 'Direct Metadata Probe',
+          ...(thLoc
+            ? {
+                locationLabel: thLoc.locationLabel,
+                locationSource: thLoc.locationSource,
+                locationPrecision: thLoc.locationPrecision,
+                ...(thLoc.latitude !== undefined ? {latitude: thLoc.latitude} : {}),
+                ...(thLoc.longitude !== undefined ? {longitude: thLoc.longitude} : {}),
+              }
+            : {locationPrecision: 'private' as const}),
+          metadata: {
+            Handle: `@${username}`,
+            ...(cleanName ? {Name: cleanName} : {}),
+            ...(thLoc ? {Location: thLoc.locationLabel} : {}),
+            ...(decodedDesc ? {Bio: decodedDesc.slice(0, 240)} : {}),
+          },
+        };
+      } catch {
+        return {platform: 'Threads', category: 'Social', status: 'rate_limited', handle: `@${username}`, url: threadsUrl, provider: 'Direct Probe'};
+      }
+    })(),
+
+    // Instagram public metadata probe (+ Meta Threads unified account cross-verification)
     (async (): Promise<PlatformPresence> => {
       const profileUrl = `https://www.instagram.com/${encoded}/`;
       try {
@@ -1409,43 +2203,339 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
           signal: AbortSignal.timeout(5500),
         });
         if (res.status === 404) {
-          return {platform: 'Instagram', category: 'Social', status: 'not_found', url: profileUrl};
+          return {platform: 'Instagram', category: 'Social', status: 'not_found', handle: `@${username}`, url: profileUrl, provider: 'Direct Probe'};
         }
-        if (!res.ok) {
-          return {platform: 'Instagram', category: 'Social', status: 'check_link', url: profileUrl};
-        }
-        const html = (await res.text()).slice(0, 60000);
-        const ogTitle = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']{2,180})["']/i)?.[1]?.trim();
-        const ogDesc =
-          html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']{2,300})["']/i)?.[1]?.trim() ||
-          html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']{2,300})["']/i)?.[1]?.trim();
-        const ogImg = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)?.[1]?.trim();
+        if (res.ok) {
+          const html = (await res.text()).slice(0, 60000);
+          const ogTitle = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']{2,180})["']/i)?.[1]?.trim();
+          const ogDesc =
+            html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']{2,300})["']/i)?.[1]?.trim() ||
+            html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']{2,300})["']/i)?.[1]?.trim();
+          const ogImg = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)?.[1]?.trim();
 
-        const looksLikeProfile =
-          Boolean(ogTitle && ogTitle.toLowerCase().includes(username.toLowerCase())) ||
-          Boolean(ogDesc && ogDesc.toLowerCase().includes(`@${username.toLowerCase()}`));
-        if (!looksLikeProfile) {
-          return {platform: 'Instagram', category: 'Social', status: 'check_link', url: profileUrl};
+          const looksLikeProfile =
+            Boolean(ogTitle && ogTitle.toLowerCase().includes(username.toLowerCase())) ||
+            Boolean(ogDesc && ogDesc.toLowerCase().includes(`@${username.toLowerCase()}`));
+          if (looksLikeProfile) {
+            const cleanName = ogTitle?.replace(/\(@[^)]+\).*$/i, '').trim();
+            const igLoc = extractPublicLocationFromProfileHtml(html, ogDesc);
+            return {
+              platform: 'Instagram',
+              category: 'Social',
+              status: 'found',
+              url: profileUrl,
+              handle: `@${username}`,
+              displayName: cleanName && cleanName.toLowerCase() !== 'instagram' ? cleanName : `@${username}`,
+              bio: ogDesc || undefined,
+              avatarUrl: ogImg && ogImg.startsWith('http') ? ogImg : undefined,
+              summary: ogDesc || ogTitle || `Active Instagram (@${username})`,
+              provider: 'Direct Metadata Probe',
+              ...(igLoc
+                ? {
+                    locationLabel: igLoc.locationLabel,
+                    locationSource: igLoc.locationSource,
+                    locationPrecision: igLoc.locationPrecision,
+                    ...(igLoc.latitude !== undefined ? {latitude: igLoc.latitude} : {}),
+                    ...(igLoc.longitude !== undefined ? {longitude: igLoc.longitude} : {}),
+                  }
+                : {locationPrecision: 'private' as const}),
+              metadata: {
+                Handle: `@${username}`,
+                ...(cleanName && cleanName.toLowerCase() !== 'instagram' ? {Name: cleanName} : {}),
+                ...(igLoc ? {Location: igLoc.locationLabel} : {}),
+                ...(ogDesc ? {Bio: ogDesc} : {}),
+              },
+            };
+          }
         }
-        const cleanName = ogTitle?.replace(/\(@[^)]+\).*$/i, '').trim();
+
+        // Fallback: Meta Threads shares Instagram's handle identity directly!
+        try {
+          const thRes = await fetch(`https://www.threads.net/@${encoded}`, {
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)',
+              'Accept-Language': 'en-US,en;q=0.9',
+            },
+            signal: AbortSignal.timeout(4500),
+          });
+          if (thRes.ok) {
+            const thHtml = (await thRes.text()).slice(0, 80000);
+            const thTitle = (thHtml.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']{2,220})["']/i)?.[1] || '')
+              .replace(/&#064;/g, '@')
+              .replace(/&#x2022;|&bull;/g, '•')
+              .replace(/&amp;/g, '&')
+              .trim();
+            const thDesc = (thHtml.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']{2,350})["']/i)?.[1] || '')
+              .replace(/&#064;/g, '@')
+              .replace(/&#x2022;|&bull;/g, '•')
+              .replace(/&amp;/g, '&')
+              .trim();
+            const thImg = thHtml.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)?.[1]?.trim();
+            if (thTitle && !/^threads(\s*[•|·-]\s*log\s*in)?$/i.test(thTitle)) {
+              const cleanName = thTitle.replace(/\s*\(@[^)]+\).*$/i, '').trim();
+              return {
+                platform: 'Instagram',
+                category: 'Social',
+                status: 'found',
+                url: profileUrl,
+                handle: `@${username}`,
+                displayName: cleanName || `@${username}`,
+                avatarUrl: thImg && thImg.startsWith('http') ? thImg : undefined,
+                summary: `Active Meta/Instagram handle verified via linked Threads profile (${cleanName || `@${username}`}). Direct Instagram view is behind login wall.`,
+                provider: 'Meta Threads Cross-Verification',
+                associatedFrom: `Threads (@${username})`,
+                locationPrecision: 'private',
+                metadata: {
+                  Handle: `@${username}`,
+                  ...(cleanName ? {Name: cleanName} : {}),
+                  ...(thDesc ? {MetaThreads: thDesc.slice(0, 180)} : {}),
+                },
+              };
+            }
+          }
+        } catch {
+          // ignore
+        }
+
         return {
           platform: 'Instagram',
           category: 'Social',
-          status: 'found',
+          status: 'rate_limited',
+          handle: `@${username}`,
           url: profileUrl,
-          avatarUrl: ogImg && ogImg.startsWith('http') ? ogImg : undefined,
-          summary: ogDesc || ogTitle || `Active Instagram (@${username})`,
-          metadata: {
-            ...(cleanName && cleanName.toLowerCase() !== 'instagram' ? {Name: cleanName} : {}),
-            ...(ogDesc ? {Bio: ogDesc} : {}),
-          },
+          summary: `Instagram gated behind Meta login wall — click Open Instagram to view @${username} directly`,
+          provider: 'Direct Probe',
         };
       } catch {
-        return {platform: 'Instagram', category: 'Social', status: 'check_link', url: profileUrl};
+        return {
+          platform: 'Instagram',
+          category: 'Social',
+          status: 'rate_limited',
+          handle: `@${username}`,
+          url: profileUrl,
+          summary: `Instagram gated behind Meta login wall — click Open Instagram to view @${username} directly`,
+          provider: 'Direct Probe',
+        };
       }
     })(),
 
-    // Bluesky exact profile probe
+    // TikTok public rehydration JSON & metadata probe
+    (async (): Promise<PlatformPresence> => {
+      const profileUrl = `https://www.tiktok.com/@${encoded}`;
+      try {
+        const res = await fetch(profileUrl, {
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+            'Accept-Language': 'en-US,en;q=0.9',
+          },
+          signal: AbortSignal.timeout(5500),
+        });
+        if (res.status === 404) {
+          return {platform: 'TikTok', category: 'Video', status: 'not_found', handle: `@${username}`, url: profileUrl, provider: 'Direct Probe'};
+        }
+        const html = res.ok ? await res.text() : '';
+        if (html) {
+          const rehydMatch = html.match(
+            /<script\s+id=["']__UNIVERSAL_DATA_FOR_REHYDRATION__["'][^>]*>([\s\S]*?)<\/script>/i
+          );
+          if (rehydMatch?.[1]) {
+            try {
+              const payload = JSON.parse(rehydMatch[1]) as {
+                __DEFAULT_SCOPE__?: {
+                  'webapp.user-detail'?: {
+                    statusCode?: number;
+                    userInfo?: {
+                      user?: {
+                        uniqueId?: string;
+                        nickname?: string;
+                        signature?: string;
+                        avatarLarger?: string;
+                        avatarMedium?: string;
+                        region?: string;
+                        verified?: boolean;
+                      };
+                      stats?: {
+                        followerCount?: number;
+                        followingCount?: number;
+                        heartCount?: number;
+                        videoCount?: number;
+                      };
+                    };
+                  };
+                };
+              };
+              const detail = payload?.__DEFAULT_SCOPE__?.['webapp.user-detail'];
+              const u = detail?.userInfo?.user;
+              const stats = detail?.userInfo?.stats;
+              if (u?.uniqueId) {
+                const bio = u.signature?.trim() || undefined;
+                const ttLoc = extractPublicLocationFromProfileHtml(html, bio) || (u.region ? {locationLabel: u.region, locationSource: 'TikTok Account Region', locationPrecision: 'country' as const} : null);
+                const statsParts = [
+                  stats?.followerCount !== undefined ? `${stats.followerCount.toLocaleString()} followers` : '',
+                  stats?.followingCount !== undefined ? `${stats.followingCount.toLocaleString()} following` : '',
+                  stats?.videoCount !== undefined ? `${stats.videoCount.toLocaleString()} videos` : '',
+                ].filter(Boolean);
+                return {
+                  platform: 'TikTok',
+                  category: 'Video',
+                  status: 'found',
+                  url: `https://www.tiktok.com/@${encodeURIComponent(u.uniqueId)}`,
+                  handle: `@${u.uniqueId}`,
+                  displayName: u.nickname || `@${u.uniqueId}`,
+                  bio,
+                  avatarUrl: u.avatarLarger || u.avatarMedium || undefined,
+                  summary: [u.nickname, statsParts.join(' · '), bio].filter(Boolean).join(' · ') || `Active TikTok Profile (@${u.uniqueId})`,
+                  provider: 'Direct Profile Telemetry',
+                  ...(ttLoc
+                    ? {
+                        locationLabel: ttLoc.locationLabel,
+                        locationSource: ttLoc.locationSource,
+                        locationPrecision: ttLoc.locationPrecision,
+                        ...('latitude' in ttLoc && ttLoc.latitude !== undefined ? {latitude: ttLoc.latitude} : {}),
+                        ...('longitude' in ttLoc && ttLoc.longitude !== undefined ? {longitude: ttLoc.longitude} : {}),
+                      }
+                    : {locationPrecision: 'private' as const}),
+                  metadata: {
+                    Handle: `@${u.uniqueId}`,
+                    ...(u.nickname ? {Name: u.nickname} : {}),
+                    ...(stats?.followerCount !== undefined ? {Followers: stats.followerCount} : {}),
+                    ...(stats?.followingCount !== undefined ? {Following: stats.followingCount} : {}),
+                    ...(stats?.heartCount !== undefined ? {Likes: stats.heartCount} : {}),
+                    ...(stats?.videoCount !== undefined ? {Videos: stats.videoCount} : {}),
+                    ...(ttLoc ? {Location: ttLoc.locationLabel} : {}),
+                    ...(bio ? {Bio: bio} : {}),
+                  },
+                };
+              }
+              if (detail?.statusCode === 10221 || detail?.statusCode === 10202) {
+                return {platform: 'TikTok', category: 'Video', status: 'not_found', handle: `@${username}`, url: profileUrl, provider: 'Direct Profile Telemetry'};
+              }
+            } catch {
+              // fall through to OG parser
+            }
+          }
+
+          const head = html.slice(0, 80000);
+          const ogTitle = head.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']{2,180})["']/i)?.[1]?.trim();
+          const ogDesc =
+            head.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']{2,300})["']/i)?.[1]?.trim() ||
+            head.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']{2,300})["']/i)?.[1]?.trim();
+          const ogImg = head.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)?.[1]?.trim();
+
+          const looksLikeProfile =
+            Boolean(ogTitle && (ogTitle.toLowerCase().includes(username.toLowerCase()) || ogTitle.includes('@'))) ||
+            Boolean(ogDesc && ogDesc.toLowerCase().includes(username.toLowerCase()));
+          if (looksLikeProfile) {
+            const cleanName = ogTitle?.replace(/\s*\(@[^)]+\).*$/i, '')?.replace(/\s*\|\s*TikTok.*$/i, '')?.trim();
+            const ttLoc = extractPublicLocationFromProfileHtml(head, ogDesc);
+            return {
+              platform: 'TikTok',
+              category: 'Video',
+              status: 'found',
+              url: profileUrl,
+              handle: `@${username}`,
+              displayName: cleanName || `@${username}`,
+              bio: ogDesc || undefined,
+              avatarUrl: ogImg && ogImg.startsWith('http') ? ogImg : undefined,
+              summary: ogDesc || ogTitle || `Active TikTok Profile (@${username})`,
+              provider: 'Direct Metadata Probe',
+              ...(ttLoc
+                ? {
+                    locationLabel: ttLoc.locationLabel,
+                    locationSource: ttLoc.locationSource,
+                    locationPrecision: ttLoc.locationPrecision,
+                    ...(ttLoc.latitude !== undefined ? {latitude: ttLoc.latitude} : {}),
+                    ...(ttLoc.longitude !== undefined ? {longitude: ttLoc.longitude} : {}),
+                  }
+                : {locationPrecision: 'private' as const}),
+              metadata: {
+                Handle: `@${username}`,
+                ...(cleanName ? {Name: cleanName} : {}),
+                ...(ttLoc ? {Location: ttLoc.locationLabel} : {}),
+                ...(ogDesc ? {Bio: ogDesc} : {}),
+              },
+            };
+          }
+        }
+
+        return {
+          platform: 'TikTok',
+          category: 'Video',
+          status: 'rate_limited',
+          handle: `@${username}`,
+          url: profileUrl,
+          summary: `TikTok gated automated read — click Open TikTok to view @${username} directly`,
+          provider: 'Direct Probe',
+        };
+      } catch {
+        return {
+          platform: 'TikTok',
+          category: 'Video',
+          status: 'rate_limited',
+          handle: `@${username}`,
+          url: profileUrl,
+          summary: `TikTok gated automated read — click Open TikTok to view @${username} directly`,
+          provider: 'Direct Probe',
+        };
+      }
+    })(),
+
+    // WhatsApp contact link probe (if phone number or wa handle)
+    (async (): Promise<PlatformPresence> => {
+      const cleanPhone = username.replace(/[^0-9+]/g, '').replace(/^\+/, '');
+      if (cleanPhone.length < 7 || cleanPhone.length > 15) {
+        return {platform: 'WhatsApp', category: 'Chat', status: 'not_found', handle: username, url: `https://wa.me/${encodeURIComponent(username)}`, provider: 'Direct Probe'};
+      }
+      const waUrl = `https://wa.me/${cleanPhone}`;
+      try {
+        const res = await fetch(waUrl, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)',
+            'Accept-Language': 'en-US,en;q=0.9',
+          },
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!res.ok) {
+          return {platform: 'WhatsApp', category: 'Chat', status: 'not_found', handle: `+${cleanPhone}`, url: waUrl, provider: 'Direct Probe'};
+        }
+        const html = (await res.text()).slice(0, 40000);
+        const ogTitle = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']{2,180})["']/i)?.[1]?.trim();
+        const ogDesc = html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']{2,300})["']/i)?.[1]?.trim();
+        const ogImg = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)?.[1]?.trim();
+        const waLoc = extractPublicLocationFromProfileHtml(html, ogDesc);
+        return {
+          platform: 'WhatsApp',
+          category: 'Chat',
+          status: 'found',
+          url: waUrl,
+          handle: `+${cleanPhone}`,
+          displayName: ogTitle?.replace(/Share on WhatsApp/i, '')?.trim() || `WhatsApp (+${cleanPhone})`,
+          bio: ogDesc || undefined,
+          avatarUrl: ogImg && ogImg.startsWith('http') ? ogImg : undefined,
+          summary: ogDesc || `WhatsApp contact link for +${cleanPhone}`,
+          provider: 'Direct Metadata Probe',
+          ...(waLoc
+            ? {
+                locationLabel: waLoc.locationLabel,
+                locationSource: waLoc.locationSource,
+                locationPrecision: waLoc.locationPrecision,
+                ...(waLoc.latitude !== undefined ? {latitude: waLoc.latitude} : {}),
+                ...(waLoc.longitude !== undefined ? {longitude: waLoc.longitude} : {}),
+              }
+            : {locationPrecision: 'private' as const}),
+          metadata: {
+            Handle: `+${cleanPhone}`,
+            WhatsAppUrl: waUrl,
+            ...(waLoc ? {Location: waLoc.locationLabel} : {}),
+          },
+        };
+      } catch {
+        return {platform: 'WhatsApp', category: 'Chat', status: 'rate_limited', handle: `+${cleanPhone}`, url: waUrl, provider: 'Direct Probe'};
+      }
+    })(),
+
+    // Bluesky (profile + recent 6 posts + dated public post location signals)
     (async (): Promise<PlatformPresence> => {
       interface BskyProfile {
         handle?: string;
@@ -1453,39 +2543,159 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
         description?: string;
         avatar?: string;
         followersCount?: number;
+        postsCount?: number;
+      }
+      interface BskyFeed {
+        feed?: Array<{post?: {uri?: string; record?: {text?: string; createdAt?: string}}}>;
       }
       const actor = username.includes('.') ? username : `${username}.bsky.social`;
       try {
-        const res = await fetch(
-          `https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor=${encodeURIComponent(actor)}`,
-          {headers: {'User-Agent': 'FindMe-OSINT-Workbench/1.0'}, signal: AbortSignal.timeout(4500)}
-        );
+        const [res, feedRes] = await Promise.all([
+          fetch(
+            `https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor=${encodeURIComponent(actor)}`,
+            {headers: {'User-Agent': 'FindMe-OSINT-Workbench/1.0'}, signal: AbortSignal.timeout(4500)}
+          ),
+          fetch(
+            `https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=${encodeURIComponent(actor)}&limit=6`,
+            {headers: {'User-Agent': 'FindMe-OSINT-Workbench/1.0'}, signal: AbortSignal.timeout(4500)}
+          ).catch(() => null),
+        ]);
         if (!res.ok) {
-          return {platform: 'Bluesky', category: 'Social', status: 'not_found', url: `https://bsky.app/profile/${encodeURIComponent(actor)}`};
+          return {platform: 'Bluesky', category: 'Social', status: 'not_found', handle: `@${actor}`, url: `https://bsky.app/profile/${encodeURIComponent(actor)}`, provider: 'Verified API'};
         }
         const data = (await res.json()) as BskyProfile;
+        const resolvedHandle = data.handle || actor;
+        for (const anchor of extractSocialLinksFromHtml(data.description || '')) {
+          pushCrossLink({
+            platform: anchor.platform,
+            category: anchor.category,
+            status: 'found',
+            url: anchor.url,
+            handle: anchor.handle,
+            displayName: data.displayName || anchor.handle,
+            bio: `Associated social profile linked on Bluesky (@${resolvedHandle})`,
+            summary: `Associated ${anchor.platform} profile (${anchor.handle || anchor.url})`,
+            provider: 'Bluesky Bio Cross-Link',
+            associatedFrom: `Bluesky (@${resolvedHandle})`,
+            metadata: anchor.handle ? {Handle: anchor.handle} : undefined,
+          });
+        }
+        const highlights: string[] = [];
+        const bskyPosts: PublicPostRecordInput[] = [];
+        if (feedRes && feedRes.ok) {
+          const feed = (await feedRes.json()) as BskyFeed;
+          for (const item of feed.feed?.slice(0, 6) ?? []) {
+            const txt = item.post?.record?.text?.replace(/\s+/g, ' ').trim();
+            if (!txt) continue;
+            const createdAt = item.post?.record?.createdAt;
+            const rkey = item.post?.uri?.split('/').pop();
+            const postUrl = rkey
+              ? `https://bsky.app/profile/${encodeURIComponent(resolvedHandle)}/post/${encodeURIComponent(rkey)}`
+              : `https://bsky.app/profile/${encodeURIComponent(resolvedHandle)}`;
+            if (highlights.length < 3) {
+              highlights.push(`${createdAt ? `[${createdAt.slice(0, 10)}] ` : ''}${txt.slice(0, 140)}`);
+            }
+            bskyPosts.push({
+              platform: 'Bluesky',
+              text: txt,
+              publishedAt: createdAt,
+              evidenceUrl: postUrl,
+            });
+          }
+        }
+        const publicPostClues = extractPublicPostLocationSignals(bskyPosts);
+        const bskyLoc =
+          (publicPostClues[0]
+            ? {
+                locationLabel: publicPostClues[0].locationText,
+                locationSource: 'Public Post Disclosure',
+                locationPrecision: (publicPostClues[0].latitude !== undefined ? 'exact_venue' : 'city_region') as
+                  | 'exact_venue'
+                  | 'city_region',
+                ...(publicPostClues[0].latitude !== undefined ? {latitude: publicPostClues[0].latitude} : {}),
+                ...(publicPostClues[0].longitude !== undefined ? {longitude: publicPostClues[0].longitude} : {}),
+              }
+            : null) ||
+          extractPublicLocationFromText([data.description, ...highlights].filter(Boolean).join('\n'));
         return {
           platform: 'Bluesky',
           category: 'Social',
           status: 'found',
-          url: `https://bsky.app/profile/${encodeURIComponent(data.handle || actor)}`,
+          url: `https://bsky.app/profile/${encodeURIComponent(resolvedHandle)}`,
+          handle: `@${resolvedHandle}`,
+          displayName: data.displayName || resolvedHandle,
+          bio: data.description || undefined,
+          highlights: highlights.length > 0 ? highlights : undefined,
+          publicPostClues: publicPostClues.length > 0 ? publicPostClues : undefined,
           avatarUrl: data.avatar,
           summary: [data.displayName, data.description].filter(Boolean).join(' · ') || 'Active Bluesky profile',
+          provider: 'Verified API',
+          ...(bskyLoc
+            ? {
+                locationLabel: bskyLoc.locationLabel,
+                locationSource: bskyLoc.locationSource,
+                locationPrecision: bskyLoc.locationPrecision,
+                ...(bskyLoc.latitude !== undefined ? {latitude: bskyLoc.latitude} : {}),
+                ...(bskyLoc.longitude !== undefined ? {longitude: bskyLoc.longitude} : {}),
+              }
+            : {locationPrecision: 'private' as const}),
           metadata: {
+            Handle: `@${resolvedHandle}`,
             ...(data.displayName ? {Name: data.displayName} : {}),
+            ...(bskyLoc ? {Location: bskyLoc.locationLabel} : {}),
             ...(data.description ? {Bio: data.description.slice(0, 240)} : {}),
             ...(data.followersCount !== undefined ? {Followers: data.followersCount} : {}),
+            ...(data.postsCount !== undefined ? {Posts: data.postsCount} : {}),
           },
         };
       } catch {
-        return {platform: 'Bluesky', category: 'Social', status: 'error', url: `https://bsky.app/profile/${encodeURIComponent(actor)}`};
+        return {platform: 'Bluesky', category: 'Social', status: 'error', handle: `@${actor}`, url: `https://bsky.app/profile/${encodeURIComponent(actor)}`, provider: 'Verified API'};
+      }
+    })(),
+
+    // Medium
+    (async (): Promise<PlatformPresence> => {
+      const mediumUrl = `https://medium.com/@${encoded}`;
+      try {
+        const res = await fetch(mediumUrl, {
+          headers: {'User-Agent': 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)'},
+          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        });
+        if (res.status === 404) {
+          return {platform: 'Medium', category: 'Publishing', status: 'not_found', handle: `@${username}`, url: mediumUrl, provider: 'Direct Probe'};
+        }
+        if (!res.ok) {
+          return {platform: 'Medium', category: 'Publishing', status: 'error', handle: `@${username}`, url: mediumUrl, provider: 'Direct Probe'};
+        }
+        const html = (await res.text()).slice(0, 48000);
+        const ogTitle = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']{2,160})["']/i)?.[1]?.trim();
+        const ogDesc = html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']{2,260})["']/i)?.[1]?.trim();
+        const ogImg = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)?.[1]?.trim();
+        if (!ogTitle || /medium/i.test(ogTitle) && !ogTitle.includes('–') && !ogTitle.toLowerCase().includes(username.toLowerCase())) {
+          return {platform: 'Medium', category: 'Publishing', status: 'not_found', handle: `@${username}`, url: mediumUrl, provider: 'Direct Probe'};
+        }
+        const cleanDisplay = ogTitle.replace(/\s*[–-]\s*Medium.*$/i, '').trim();
+        return {
+          platform: 'Medium',
+          category: 'Publishing',
+          status: 'found',
+          url: mediumUrl,
+          handle: `@${username}`,
+          displayName: cleanDisplay || `@${username}`,
+          bio: ogDesc || undefined,
+          avatarUrl: ogImg && ogImg.startsWith('http') ? ogImg : undefined,
+          summary: ogDesc || cleanDisplay || `Active Medium writer (@${username})`,
+          provider: 'Direct Metadata Probe',
+        };
+      } catch {
+        return {platform: 'Medium', category: 'Publishing', status: 'error', handle: `@${username}`, url: mediumUrl, provider: 'Direct Probe'};
       }
     })(),
 
     // Substack
     (async (): Promise<PlatformPresence> => {
       if (!/^[a-zA-Z0-9-]{2,39}$/.test(username)) {
-        return {platform: 'Substack', category: 'Social', status: 'not_found', url: `https://${encoded}.substack.com`};
+        return {platform: 'Substack', category: 'Publishing', status: 'not_found', handle: username, url: `https://${encoded}.substack.com`, provider: 'Direct Probe'};
       }
       try {
         const res = await fetch(`https://${encoded}.substack.com`, {
@@ -1493,20 +2703,29 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
           signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         });
         if (res.status === 404) {
-          return {platform: 'Substack', category: 'Social', status: 'not_found', url: `https://${encoded}.substack.com`};
+          return {platform: 'Substack', category: 'Publishing', status: 'not_found', handle: username, url: `https://${encoded}.substack.com`, provider: 'Direct Probe'};
         }
         if (!res.ok) {
-          return {platform: 'Substack', category: 'Social', status: 'error', url: `https://${encoded}.substack.com`};
+          return {platform: 'Substack', category: 'Publishing', status: 'error', handle: username, url: `https://${encoded}.substack.com`, provider: 'Direct Probe'};
         }
+        const html = (await res.text()).slice(0, 48000);
+        const ogTitle = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']{2,160})["']/i)?.[1]?.trim();
+        const ogDesc = html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']{2,260})["']/i)?.[1]?.trim();
+        const ogImg = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)?.[1]?.trim();
         return {
           platform: 'Substack',
-          category: 'Social',
+          category: 'Publishing',
           status: 'found',
           url: `https://${encoded}.substack.com`,
-          summary: 'Active Substack publication',
+          handle: `@${username}`,
+          displayName: ogTitle || username,
+          bio: ogDesc || undefined,
+          avatarUrl: ogImg && ogImg.startsWith('http') ? ogImg : undefined,
+          summary: ogDesc || ogTitle || 'Active Substack publication',
+          provider: 'Direct Metadata Probe',
         };
       } catch {
-        return {platform: 'Substack', category: 'Social', status: 'error', url: `https://${encoded}.substack.com`};
+        return {platform: 'Substack', category: 'Publishing', status: 'error', handle: username, url: `https://${encoded}.substack.com`, provider: 'Direct Probe'};
       }
     })(),
 
@@ -1518,11 +2737,11 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
           signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         });
         if (!res.ok) {
-          return {platform: 'Steam', category: 'Gaming', status: 'error', url: `https://steamcommunity.com/id/${encoded}`};
+          return {platform: 'Steam', category: 'Gaming', status: 'error', handle: username, url: `https://steamcommunity.com/id/${encoded}`, provider: 'Direct API'};
         }
         const xml = await res.text();
         if (xml.includes('<error>') || !xml.includes('<steamID64>')) {
-          return {platform: 'Steam', category: 'Gaming', status: 'not_found', url: `https://steamcommunity.com/id/${encoded}`};
+          return {platform: 'Steam', category: 'Gaming', status: 'not_found', handle: username, url: `https://steamcommunity.com/id/${encoded}`, provider: 'Direct API'};
         }
         const nameMatch = xml.match(/<steamID><!\[CDATA\[(.*?)\]\]><\/steamID>/)?.[1]?.trim();
         const realNameMatch = xml.match(/<realname><!\[CDATA\[(.*?)\]\]><\/realname>/)?.[1]?.trim();
@@ -1530,21 +2749,35 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
           xml.match(/<location><!\[CDATA\[(.*?)\]\]><\/location>/)?.[1]?.trim() ||
           xml.match(/<location>([^<]+)<\/location>/)?.[1]?.trim();
         const stateMatch = xml.match(/<onlineState>(.*?)<\/onlineState>/)?.[1]?.trim();
+        const summaryMatch = xml.match(/<summary><!\[CDATA\[([\s\S]*?)\]\]><\/summary>/)?.[1]?.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
         const avatarMatch = xml.match(/<avatarFull><!\[CDATA\[(.*?)\]\]><\/avatarFull>/)?.[1]?.trim();
+        const cleanBio = summaryMatch && !/^no information given/i.test(summaryMatch) ? summaryMatch.slice(0, 260) : undefined;
         return {
           platform: 'Steam',
           category: 'Gaming',
           status: 'found',
           url: `https://steamcommunity.com/id/${encoded}`,
+          handle: nameMatch || username,
+          displayName: realNameMatch || nameMatch || username,
+          bio: cleanBio,
           avatarUrl: avatarMatch,
           summary: [nameMatch, locationMatch, stateMatch].filter(Boolean).join(' · ') || 'Active Steam gaming profile',
+          provider: 'Verified API',
+          ...(locationMatch
+            ? {
+                locationLabel: locationMatch,
+                locationSource: 'Profile Location Field',
+                locationPrecision: 'city_region' as const,
+              }
+            : {locationPrecision: 'private' as const}),
           metadata: {
             ...(realNameMatch || nameMatch ? {Name: realNameMatch || nameMatch!} : {}),
             ...(locationMatch ? {Location: locationMatch} : {}),
+            ...(stateMatch ? {Status: stateMatch} : {}),
           },
         };
       } catch {
-        return {platform: 'Steam', category: 'Gaming', status: 'error', url: `https://steamcommunity.com/id/${encoded}`};
+        return {platform: 'Steam', category: 'Gaming', status: 'error', handle: username, url: `https://steamcommunity.com/id/${encoded}`, provider: 'Direct API'};
       }
     })(),
 
@@ -1561,22 +2794,30 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
           signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         });
         if (!res.ok) {
-          return {platform: 'Roblox', category: 'Gaming', status: 'error', url: `https://www.roblox.com/search/users?keyword=${encoded}`};
+          return {platform: 'Roblox', category: 'Gaming', status: 'error', handle: `@${username}`, url: `https://www.roblox.com/search/users?keyword=${encoded}`, provider: 'Verified API'};
         }
         const body = (await res.json()) as RobloxResp;
         const user = body.data?.[0];
         if (!user) {
-          return {platform: 'Roblox', category: 'Gaming', status: 'not_found', url: `https://www.roblox.com/search/users?keyword=${encoded}`};
+          return {platform: 'Roblox', category: 'Gaming', status: 'not_found', handle: `@${username}`, url: `https://www.roblox.com/search/users?keyword=${encoded}`, provider: 'Verified API'};
         }
         return {
           platform: 'Roblox',
           category: 'Gaming',
           status: 'found',
           url: `https://www.roblox.com/users/${user.id}/profile`,
+          handle: `@${user.name}`,
+          displayName: user.displayName || user.name,
           summary: `${user.displayName} (@${user.name})${user.hasVerifiedBadge ? ' · Verified' : ''}`,
+          provider: 'Verified API',
+          metadata: {
+            Handle: `@${user.name}`,
+            Name: user.displayName,
+            ...(user.hasVerifiedBadge ? {Verified: 'Yes'} : {}),
+          },
         };
       } catch {
-        return {platform: 'Roblox', category: 'Gaming', status: 'error', url: `https://www.roblox.com/search/users?keyword=${encoded}`};
+        return {platform: 'Roblox', category: 'Gaming', status: 'error', handle: `@${username}`, url: `https://www.roblox.com/search/users?keyword=${encoded}`, provider: 'Verified API'};
       }
     })(),
 
@@ -1591,10 +2832,10 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
           signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         });
         if (res.status === 404) {
-          return {platform: 'Speedrun.com', category: 'Gaming', status: 'not_found', url: `https://www.speedrun.com/users/${encoded}`};
+          return {platform: 'Speedrun.com', category: 'Gaming', status: 'not_found', handle: username, url: `https://www.speedrun.com/users/${encoded}`, provider: 'Verified API'};
         }
         if (!res.ok) {
-          return {platform: 'Speedrun.com', category: 'Gaming', status: 'error', url: `https://www.speedrun.com/users/${encoded}`};
+          return {platform: 'Speedrun.com', category: 'Gaming', status: 'error', handle: username, url: `https://www.speedrun.com/users/${encoded}`, provider: 'Verified API'};
         }
         const body = (await res.json()) as SpeedrunResp;
         const country = body.data?.location?.country?.names?.international;
@@ -1603,21 +2844,31 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
           category: 'Gaming',
           status: 'found',
           url: body.data?.weblink ?? `https://www.speedrun.com/users/${encoded}`,
+          handle: username,
+          displayName: body.data?.names?.international || username,
           summary: [body.data?.names?.international, country].filter(Boolean).join(' · ') || 'Speedrunner profile',
+          provider: 'Verified API',
+          ...(country
+            ? {
+                locationLabel: country,
+                locationSource: 'Profile Country Field',
+                locationPrecision: 'country' as const,
+              }
+            : {locationPrecision: 'private' as const}),
           metadata: {
             ...(body.data?.names?.international ? {Name: body.data.names.international} : {}),
             ...(country ? {Location: country} : {}),
           },
         };
       } catch {
-        return {platform: 'Speedrun.com', category: 'Gaming', status: 'error', url: `https://www.speedrun.com/users/${encoded}`};
+        return {platform: 'Speedrun.com', category: 'Gaming', status: 'error', handle: username, url: `https://www.speedrun.com/users/${encoded}`, provider: 'Verified API'};
       }
     })(),
 
     // itch.io
     (async (): Promise<PlatformPresence> => {
       if (!/^[a-zA-Z0-9-]{2,39}$/.test(username)) {
-        return {platform: 'itch.io', category: 'Gaming', status: 'not_found', url: `https://${encoded}.itch.io`};
+        return {platform: 'itch.io', category: 'Gaming', status: 'not_found', handle: username, url: `https://${encoded}.itch.io`, provider: 'Direct Probe'};
       }
       try {
         const res = await fetch(`https://${encoded}.itch.io`, {
@@ -1625,20 +2876,23 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
           signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         });
         if (res.status === 404) {
-          return {platform: 'itch.io', category: 'Gaming', status: 'not_found', url: `https://${encoded}.itch.io`};
+          return {platform: 'itch.io', category: 'Gaming', status: 'not_found', handle: username, url: `https://${encoded}.itch.io`, provider: 'Direct Probe'};
         }
         if (!res.ok) {
-          return {platform: 'itch.io', category: 'Gaming', status: 'error', url: `https://${encoded}.itch.io`};
+          return {platform: 'itch.io', category: 'Gaming', status: 'error', handle: username, url: `https://${encoded}.itch.io`, provider: 'Direct Probe'};
         }
         return {
           platform: 'itch.io',
           category: 'Gaming',
           status: 'found',
+          handle: username,
+          displayName: username,
           url: `https://${encoded}.itch.io`,
           summary: 'Indie game creator page found',
+          provider: 'Direct Probe',
         };
       } catch {
-        return {platform: 'itch.io', category: 'Gaming', status: 'error', url: `https://${encoded}.itch.io`};
+        return {platform: 'itch.io', category: 'Gaming', status: 'error', handle: username, url: `https://${encoded}.itch.io`, provider: 'Direct Probe'};
       }
     })(),
 
@@ -1650,124 +2904,101 @@ async function lookupUsernamePlatforms(username: string): Promise<PlatformPresen
           signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         });
         if (res.status === 404) {
-          return {platform: 'Hugging Face', category: 'Developer', status: 'not_found', url: `https://huggingface.co/${encoded}`};
+          return {platform: 'Hugging Face', category: 'Developer', status: 'not_found', handle: `@${username}`, url: `https://huggingface.co/${encoded}`, provider: 'Direct Probe'};
         }
         if (!res.ok) {
-          return {platform: 'Hugging Face', category: 'Developer', status: 'error', url: `https://huggingface.co/${encoded}`};
+          return {platform: 'Hugging Face', category: 'Developer', status: 'error', handle: `@${username}`, url: `https://huggingface.co/${encoded}`, provider: 'Direct Probe'};
         }
         return {
           platform: 'Hugging Face',
           category: 'Developer',
           status: 'found',
+          handle: `@${username}`,
+          displayName: username,
           url: `https://huggingface.co/${encoded}`,
           summary: 'AI & ML models/profile page found',
+          provider: 'Direct Probe',
         };
       } catch {
-        return {platform: 'Hugging Face', category: 'Developer', status: 'error', url: `https://huggingface.co/${encoded}`};
+        return {platform: 'Hugging Face', category: 'Developer', status: 'error', handle: `@${username}`, url: `https://huggingface.co/${encoded}`, provider: 'Direct Probe'};
       }
     })(),
   ];
 
-  const [checkUsernameItems, directResults] = await Promise.all([
-    checkUsernamePromise,
-    Promise.all(checks),
-  ]);
-
-  if (checkUsernameItems.length === 0) {
-    return directResults;
-  }
-
-  const directByCanonicalId = new Map<string, PlatformPresence>();
-  const extraDirect: PlatformPresence[] = [];
+  const directResults = await Promise.all(checks);
+  const byPlatform = new Map<string, PlatformPresence>();
 
   for (const item of directResults) {
-    const canonicalId = DIRECT_TO_CHECKUSERNAME_ID[item.platform];
-    if (canonicalId) {
-      directByCanonicalId.set(canonicalId, item);
-    } else {
-      extraDirect.push({
-        ...item,
-        provider: 'Direct API',
-      });
+    byPlatform.set(item.platform.toLowerCase(), item);
+  }
+  for (const cross of crossLinkedAccounts) {
+    const key = cross.platform.toLowerCase();
+    const existing = byPlatform.get(key);
+    if (!existing || existing.status !== 'found') {
+      byPlatform.set(key, cross);
     }
   }
 
-  const merged: PlatformPresence[] = [];
-  for (const cu of checkUsernameItems) {
-    const category: PlatformPresence['category'] =
-      cu.category && CHECKUSERNAME_ALLOWED_CATEGORIES.has(cu.category as PlatformPresence['category'])
-        ? (cu.category as PlatformPresence['category'])
-        : 'Social';
-
-    let mappedStatus: PlatformPresence['status'];
-    let defaultSummary: string;
-    if (cu.status === 'taken') {
-      mappedStatus = 'found';
-      defaultSummary = 'Verified on CheckUsername.io';
-    } else if (cu.status === 'available') {
-      mappedStatus = 'not_found';
-      defaultSummary = 'Available / not registered';
-    } else if (cu.status === 'check_link') {
-      mappedStatus = 'check_link';
-      defaultSummary = 'Direct profile link from CheckUsername.io';
-    } else {
-      mappedStatus = 'not_found';
-      defaultSummary = 'Username format invalid on this platform';
-    }
-
-    const baseEntry: PlatformPresence = {
-      platform: cu.name,
-      category,
-      status: mappedStatus,
-      url: cu.profileUrl ?? '',
-      summary: defaultSummary,
-      provider: 'CheckUsername.io',
-    };
-
-    const direct = directByCanonicalId.get(cu.id);
-    if (direct && (direct.status === 'found' || direct.status === 'not_found')) {
-      merged.push({
-        ...baseEntry,
-        status: direct.status,
-        url: direct.url || baseEntry.url,
-        avatarUrl: direct.avatarUrl,
-        summary: direct.status === 'found' ? (direct.summary ?? baseEntry.summary) : baseEntry.summary,
-        metadata: direct.metadata,
-        provider: 'CheckUsername.io + Verified API',
-      });
-    } else {
-      merged.push(baseEntry);
-    }
-  }
-
-  const combined = [...merged, ...extraDirect];
+  const combined = Array.from(byPlatform.values());
   const rank: Record<PlatformPresence['status'], number> = {
     found: 0,
-    check_link: 1,
+    rate_limited: 1,
     not_found: 2,
-    rate_limited: 3,
-    error: 4,
+    error: 3,
   };
   return combined.sort((a, b) => rank[a.status] - rank[b.status]);
 }
 
-async function findMatchingWebsites(rawName: string): Promise<DiscoveredSiteMatch[]> {
-  const slug = rawName
-    .toLowerCase()
-    .replace(/^@+/, '')
-    .replace(/[^a-z0-9-]/g, '');
-  if (slug.length < 2 || slug.length > 48) return [];
-  const tlds = ['com', 'org', 'net', 'io', 'co', 'dev', 'me', 'tv', 'gg', 'ai'];
+const MAJOR_SOCIAL_DOMAINS = new Set([
+  'instagram.com',
+  'www.instagram.com',
+  'x.com',
+  'twitter.com',
+  'www.twitter.com',
+  'facebook.com',
+  'www.facebook.com',
+  'tiktok.com',
+  'www.tiktok.com',
+  'linkedin.com',
+  'www.linkedin.com',
+  'youtube.com',
+  'www.youtube.com',
+  'reddit.com',
+  'www.reddit.com',
+  'github.com',
+  'twitch.tv',
+  'steamcommunity.com',
+  'pinterest.com',
+  'threads.net',
+]);
+
+async function resolveVerifiedDomains(candidateDomains: string[]): Promise<DiscoveredSiteMatch[]> {
+  const cleaned = Array.from(
+    new Set(
+      candidateDomains
+        .map((d) =>
+          d
+            .trim()
+            .replace(/^https?:\/\//i, '')
+            .replace(/^www\./i, '')
+            .split('/')[0]
+            .split(':')[0]
+            .toLowerCase()
+        )
+        .filter((d) => DOMAIN_REGEX.test(d) && !isBlockedHostname(d) && !MAJOR_SOCIAL_DOMAINS.has(d))
+    )
+  ).slice(0, 6);
+
+  if (cleaned.length === 0) return [];
   const checks = await Promise.all(
-    tlds.map(async (tld): Promise<DiscoveredSiteMatch | null> => {
-      const domain = `${slug}.${tld}`;
+    cleaned.map(async (domain): Promise<DiscoveredSiteMatch | null> => {
       try {
         const [aRecords, mxRecords] = await Promise.all([
           queryDoh(domain, 'A'),
           queryDoh(domain, 'MX'),
         ]);
         const ip = aRecords[0]?.data;
-        if (!ip) return null;
+        if (!ip || isPrivateOrReservedIp(ip)) return null;
         return {
           domain,
           ip,
@@ -1812,16 +3043,81 @@ async function huntUsernamePublicLocations(params: {
   usernameChecks: PlatformPresence[];
   discoveredSites: DiscoveredSiteMatch[];
   webMentions: WebMentionItem[];
+  hints?: SearchTargetHints;
 }): Promise<{
   profileLocations: UsernameLocationClue[];
   extraMentions: WebMentionItem[];
   updatedChecks: PlatformPresence[];
+  verifiedWebsites: string[];
+  entityDisambiguation?: InvestigationResult['entityDisambiguation'];
 }> {
-  const {rawQuery, handleSlug, usernameChecks, discoveredSites, webMentions} = params;
+  const {rawQuery, handleSlug, usernameChecks, webMentions, hints} = params;
   const rawClues: UsernameLocationClue[] = [];
   const seenKeys = new Set<string>();
   const extraMentions: WebMentionItem[] = [];
-  let updatedChecks = [...usernameChecks];
+  const updatedChecks: PlatformPresence[] = [];
+  const seenPlatforms = new Set<string>();
+
+  const hasFilterConstraint = Boolean(
+    hints?.preferredSite ||
+    hints?.locationHint ||
+    hints?.targetName ||
+    (hints?.metaUsernames && hints.metaUsernames.length > 0)
+  );
+
+  const cleanPrefSite = hints?.preferredSite
+    ? hints.preferredSite.replace(/^https?:\/\//i, '').replace(/^www\./i, '').split('/')[0].toLowerCase()
+    : '';
+
+  const upsertCheck = (entry: PlatformPresence, preferFront = false) => {
+    const platKey = entry.platform.toLowerCase();
+    const existingIdx = updatedChecks.findIndex((c) => c.platform.toLowerCase() === platKey);
+    if (existingIdx >= 0) {
+      if (entry.status === 'found' || updatedChecks[existingIdx].status !== 'found') {
+        updatedChecks[existingIdx] = entry;
+      }
+      return;
+    }
+    seenPlatforms.add(platKey);
+    if (preferFront) {
+      updatedChecks.unshift(entry);
+    } else {
+      updatedChecks.push(entry);
+    }
+  };
+
+  for (const chk of usernameChecks) {
+    upsertCheck(chk, false);
+  }
+
+  // Pre-screen blind probe accounts against active filters to prevent identity pollution
+  for (const acct of updatedChecks) {
+    if (acct.status !== 'found') continue;
+    const platLower = acct.platform.toLowerCase();
+    const urlLower = acct.url.toLowerCase();
+
+    const matchesPref = cleanPrefSite && (platLower.includes(cleanPrefSite.replace(/\.[a-z]+$/, '')) || urlLower.includes(cleanPrefSite));
+    const matchesMeta = hints?.metaUsernames?.some((m) => {
+      const cleanM = m.replace(/^@+/, '').toLowerCase();
+      return urlLower.includes(cleanM) || (acct.handle && acct.handle.toLowerCase().includes(cleanM));
+    });
+    const matchesName = hints?.targetName && (
+      (acct.displayName && acct.displayName.toLowerCase().includes(hints.targetName.toLowerCase())) ||
+      (typeof acct.metadata?.Name === 'string' && acct.metadata.Name.toLowerCase().includes(hints.targetName.toLowerCase()))
+    );
+
+    if (matchesPref || matchesMeta || matchesName) {
+      acct.matchConfidence = 'corroborated';
+      acct.disambiguationNote = undefined;
+    } else if (hasFilterConstraint) {
+      acct.matchConfidence = 'uncorrelated';
+      acct.disambiguationNote = cleanPrefSite
+        ? `Third-party platform account; target search priority locked to ${cleanPrefSite}.`
+        : 'Third-party platform registration; unverified identity connection to target.';
+    } else {
+      acct.matchConfidence = 'probable';
+    }
+  }
 
   const addClue = (clue: UsernameLocationClue) => {
     const cleanText = clue.locationText.replace(/\s+/g, ' ').trim();
@@ -1832,27 +3128,50 @@ async function huntUsernamePublicLocations(params: {
     ) {
       return;
     }
-    const key = cleanText.toLowerCase();
+    const key = `${cleanText.toLowerCase()}::${(clue.publishedAt || '').slice(0, 10)}::${clue.signalType || 'profile_bio'}`;
     if (!seenKeys.has(key)) {
       seenKeys.add(key);
       rawClues.push({...clue, locationText: cleanText});
     }
   };
 
-  // Pass 1: Extract explicit Location fields from verified platform APIs & bios
-  let discoveredRealName = '';
+  // Pass 1: Extract explicit Location, Website fields, AND dated public post clues from verified platform APIs & bios
+  let discoveredRealName = hints?.targetName?.trim() || '';
   const discoveredWebsites = new Set<string>();
   for (const acct of updatedChecks) {
     if (acct.status !== 'found') continue;
+
+    // Do NOT pollute target persona with unverified third-party account details when filters are active!
+    if (hasFilterConstraint && acct.matchConfidence === 'uncorrelated') {
+      continue;
+    }
+
     const meta = acct.metadata ?? {};
-    if (typeof meta.Location === 'string' && meta.Location.trim()) {
-      addClue({
-        source: `${acct.platform} Profile`,
-        locationText: meta.Location.trim(),
-        confidence: 'high',
-        evidenceUrl: acct.url,
-        snippet: typeof meta.Bio === 'string' ? meta.Bio.slice(0, 140) : acct.summary,
-      });
+    for (const postClue of acct.publicPostClues ?? []) {
+      addClue(postClue);
+    }
+    const acctLoc =
+      acct.locationLabel?.trim() ||
+      (typeof meta.Location === 'string' ? meta.Location.trim() : '');
+    if (acctLoc) {
+      const conflictsLocation = hints?.locationHint &&
+        !acctLoc.toLowerCase().includes(hints.locationHint.toLowerCase()) &&
+        !hints.locationHint.toLowerCase().includes(acctLoc.toLowerCase());
+
+      if (!conflictsLocation || acct.matchConfidence === 'corroborated') {
+        addClue({
+          source: `${acct.platform} (${acct.locationSource || 'Profile Location'})`,
+          platform: acct.platform,
+          signalType: acct.locationSource?.toLowerCase().includes('post') ? 'public_post' : 'profile_bio',
+          locationText: acctLoc,
+          confidence: 'high',
+          evidenceUrl: acct.url,
+          snippet: typeof meta.Bio === 'string' ? meta.Bio.slice(0, 140) : acct.summary,
+          ...(typeof acct.latitude === 'number' && typeof acct.longitude === 'number'
+            ? {latitude: acct.latitude, longitude: acct.longitude}
+            : {}),
+        });
+      }
     }
     if (!discoveredRealName && typeof meta.Name === 'string' && meta.Name.trim()) {
       const candidateName = meta.Name.trim();
@@ -1865,18 +3184,42 @@ async function huntUsernamePublicLocations(params: {
     }
   }
 
-  // Pass 2: Multi-platform Google Search Grounding (Instagram, X, TikTok, Threads, YouTube, Linktree, LinkedIn)
+  // Pass 2: Disambiguated Search Grounding, Associated Social Profiles & Public Post Location Extraction
   const searchHandle = handleSlug || rawQuery;
   const parseGroundedJson = (rawSummary?: string): {
     realName?: string;
     instagramSummary?: string;
     instagramUrl?: string;
+    verifiedProfiles?: Array<{
+      platform?: string;
+      handle?: string;
+      displayName?: string;
+      url?: string;
+      bio?: string;
+      summary?: string;
+      followersOrMetric?: string;
+      location?: string;
+      locationSource?: string;
+      associatedFrom?: string;
+      highlights?: string[];
+    }>;
+    publicPostLocations?: Array<{
+      platform?: string;
+      locationText?: string;
+      publishedDate?: string;
+      signalType?: string;
+      postSnippet?: string;
+      postUrl?: string;
+      confidence?: string;
+    }>;
+    officialWebsites?: string[];
     locations?: Array<{
       source?: string;
       locationText?: string;
       confidence?: string;
       snippet?: string;
       evidenceUrl?: string;
+      publishedDate?: string;
     }>;
   } | null => {
     if (!rawSummary) return null;
@@ -1894,20 +3237,76 @@ async function huntUsernamePublicLocations(params: {
     }
   };
 
-  const pass2Prompt = `Search public web results for the username/handle "${searchHandle}" (and "${rawQuery}") across Instagram (site:instagram.com "${searchHandle}"), X/Twitter, TikTok, Threads, YouTube, Linktree, Reddit, and public interviews/articles.
-ONLY report real, publicly indexed facts — NEVER guess or invent a location if none appears in search results.
+  const disambigLines = [
+    `Primary Query / Handle: "${rawQuery}"${handleSlug && handleSlug !== rawQuery ? ` (slug: "${handleSlug}")` : ''}`,
+    hints?.targetName ? `Target Real Name / Alias Constraint: "${hints.targetName}"` : '',
+    hints?.preferredSite ? `Target Active Site / Platform Priority: "${hints.preferredSite}"` : '',
+    hints?.locationHint ? `Target Location / Context Constraint: "${hints.locationHint}"` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const siteFocusClause = hints?.preferredSite
+    ? `PRIORITY SITE FILTER ACTIVE: The target's active priority platform is "${hints.preferredSite}".
+    Search site:${hints.preferredSite} for "${hints.targetName || rawQuery}" (or handle "${searchHandle}") first.
+    Extract ONLY verified profiles for THIS specific individual. Do NOT substitute or include accounts of different people from other websites.`
+    : `Identify and verify ALL associated social and creator profiles (TikTok, WhatsApp, Instagram, X/Twitter, Facebook, Threads, LinkedIn, YouTube, GitHub, Reddit, Telegram, Bluesky, Mastodon, official websites, and authoritative sources) belonging to THIS specific subject.`;
+
+  const pass2Prompt = `Perform strict entity disambiguation via Google Search, resolve associated social profiles, and extract public post location disclosures:
+${disambigLines}
+
+${siteFocusClause}
+CRITICAL ANTI-CONFUSION & DISAMBIGUATION RULES:
+1. STRICT ENTITY LOCK: Include ONLY results clearly belonging to the SPECIFIC subject matching the target + filters above.
+2. REJECT UNRELATED CELEBRITIES & HISTORICAL ENTITIES:
+   Under NO circumstances return Wikipedia entries, celebrity bios, famous athletes, actors, politicians, or high-profile public figures who merely happen to share this first name or handle.
+3. NO BUNDLING DIFFERENT PEOPLE:
+   Do NOT bundle together two or more different individuals who happen to register the same username on different platforms.
+   Only return a profile in "verifiedProfiles" if it is genuinely the SAME individual (proven by mutual bio links, identical profile photos, verified website domains, or matching real name and city).
+4. LOCATION SANITY:
+   ${hints?.locationHint ? `Target Location constraint is "${hints.locationHint}". REJECT candidate profiles located in completely different jurisdictions unless there is verifiable evidence of relocation.` : ''}
+5. REAL NAME LOCK:
+   ${hints?.targetName ? `Target Real Name constraint is "${hints.targetName}". Do NOT return profiles for individuals with conflicting full names.` : ''}
+6. ASSOCIATED SOCIAL PROFILES: Always surface linked or cross-referenced social profiles belonging to this subject (even if their handle on other platforms differs slightly from the queried username). Include "associatedFrom" when discovered via another profile/site.
+7. PUBLIC LOCATION SIGNALS FROM POSTS & PROFILES: Inspect both static profile fields AND public posts, captions, replies, check-ins, and event appearances for disclosed cities, venues, landmarks, or geotags. For every location disclosed in a public post, record it in "publicPostLocations" with its ISO publication date (YYYY-MM-DD) when shown in search results.
+8. ZERO FABRICATION: NEVER guess or invent URLs, follower counts, websites, bios, dates, or locations. Only return fields genuinely corroborated by Google Search snippets/results.
 Return ONLY valid JSON:
 {
-  "realName": "Full public name if clearly listed, else empty string",
-  "instagramUrl": "Exact public Instagram profile URL if found, else empty string",
-  "instagramSummary": "Short public Instagram bio/location snippet if found, else empty string",
+  "realName": "Verified full public name if clearly known, else empty string",
+  "verifiedProfiles": [
+    {
+      "platform": "TikTok | WhatsApp | Instagram | X | Facebook | Threads | LinkedIn | YouTube | GitHub | Reddit | Telegram | Bluesky | Mastodon",
+      "handle": "@handle",
+      "displayName": "Display name on platform",
+      "url": "https://exact-verified-profile-url",
+      "bio": "Actual public bio/headline from search results",
+      "followersOrMetric": "Verified follower/subscriber count if shown in search snippet, else empty string",
+      "location": "Public city, venue, or address disclosed on this account/posts, else empty string",
+      "locationSource": "Profile Location | Public Post Check-In / Geotag | Business Address | empty string",
+      "associatedFrom": "How this associated profile connects to the target (e.g. Linked on website / Cross-referenced bio), else empty string",
+      "highlights": ["1-2 concise verified topics, recent posts, or role highlights"]
+    }
+  ],
+  "publicPostLocations": [
+    {
+      "platform": "Platform name (X | Instagram | Reddit | Bluesky | Threads | LinkedIn | YouTube | Blog)",
+      "locationText": "Specific city, venue, landmark, or coordinates disclosed in the public post",
+      "publishedDate": "YYYY-MM-DD if visible in search snippet, else empty string",
+      "signalType": "checkin_geotag | public_post",
+      "postSnippet": "Brief verbatim context from the public post disclosing the location",
+      "postUrl": "Direct post or profile URL",
+      "confidence": "high or medium"
+    }
+  ],
+  "officialWebsites": ["example.com"],
   "locations": [
     {
-      "source": "Platform or publication name (e.g. Instagram Bio, X Profile, YouTube About)",
-      "locationText": "City, Region/Country publicly listed by this account",
+      "source": "Platform or authoritative publication name",
+      "locationText": "City, Region/Country, or Venue verified for this subject",
       "confidence": "high or medium",
-      "snippet": "Brief quote/context showing where this location came from",
-      "evidenceUrl": "Source URL if available"
+      "publishedDate": "YYYY-MM-DD if known, else empty string",
+      "snippet": "Brief public quote/context",
+      "evidenceUrl": "Source URL"
     }
   ]
 }`;
@@ -1928,11 +3327,148 @@ Return ONLY valid JSON:
     if (!discoveredRealName && typeof parsed2.realName === 'string' && parsed2.realName.trim()) {
       discoveredRealName = parsed2.realName.trim();
     }
+    if (Array.isArray(parsed2.officialWebsites)) {
+      for (const site of parsed2.officialWebsites) {
+        if (typeof site === 'string' && site.trim()) {
+          discoveredWebsites.add(site.trim());
+        }
+      }
+    }
+    if (Array.isArray(parsed2.verifiedProfiles)) {
+      for (const vp of parsed2.verifiedProfiles) {
+        if (vp && typeof vp.platform === 'string' && typeof vp.url === 'string' && /^https?:\/\//i.test(vp.url.trim())) {
+          const cleanPlatform = vp.platform.trim();
+          const cleanBio = (vp.bio || vp.summary || '').trim();
+          const cleanHandle = vp.handle?.trim() || `@${searchHandle}`;
+          const cleanDisplay = vp.displayName?.trim() || discoveredRealName || cleanHandle;
+          const cleanMetric = vp.followersOrMetric?.trim();
+          const cleanAssociated = vp.associatedFrom?.trim();
+          const bioFallbackLoc = !vp.location?.trim() ? extractPublicLocationFromText(cleanBio) : null;
+          const cleanLocation = vp.location?.trim() || bioFallbackLoc?.locationLabel || '';
+          const cleanLocationSource = vp.location?.trim()
+            ? (vp.locationSource?.trim() || 'Public Profile / Post Geotag')
+            : (bioFallbackLoc?.locationSource || '');
+          const highlights = Array.isArray(vp.highlights)
+            ? vp.highlights.filter((h): h is string => typeof h === 'string' && h.trim().length > 0).slice(0, 3)
+            : undefined;
+          const category: PlatformPresence['category'] = /github|gitlab|dev|npm|pypi|stack/i.test(cleanPlatform)
+            ? 'Developer'
+            : /youtube|tiktok/i.test(cleanPlatform)
+              ? 'Video'
+              : /linkedin/i.test(cleanPlatform)
+                ? 'Professional'
+                : /telegram|whatsapp/i.test(cleanPlatform)
+                  ? 'Chat'
+                  : 'Social';
+
+          if (cleanLocation) {
+            addClue({
+              source: `${cleanPlatform} (${cleanLocationSource || 'Public Profile'})`,
+              platform: cleanPlatform,
+              signalType: /check-in|geotag|post/i.test(cleanLocationSource) ? 'checkin_geotag' : 'profile_bio',
+              locationText: cleanLocation,
+              confidence: /check-in|geotag|address/i.test(cleanLocationSource) ? 'high' : 'medium',
+              evidenceUrl: vp.url.trim(),
+              snippet: cleanBio ? cleanBio.slice(0, 140) : undefined,
+            });
+          }
+
+          const existingIdx = updatedChecks.findIndex((c) => c.platform.toLowerCase() === cleanPlatform.toLowerCase());
+          if (existingIdx >= 0 && updatedChecks[existingIdx].status === 'found') {
+            const existing = updatedChecks[existingIdx];
+            const finalLoc = existing.locationLabel || cleanLocation || undefined;
+            updatedChecks[existingIdx] = {
+              ...existing,
+              handle: existing.handle || cleanHandle,
+              displayName: existing.displayName || cleanDisplay,
+              bio: existing.bio || cleanBio || undefined,
+              highlights: existing.highlights?.length ? existing.highlights : highlights,
+              associatedFrom: existing.associatedFrom || cleanAssociated || undefined,
+              matchConfidence: 'corroborated',
+              disambiguationNote: undefined,
+              ...(finalLoc
+                ? {
+                    locationLabel: finalLoc,
+                    locationSource: existing.locationSource || cleanLocationSource || 'Public Profile',
+                    locationPrecision: existing.locationPrecision && existing.locationPrecision !== 'private'
+                      ? existing.locationPrecision
+                      : ('city_region' as const),
+                  }
+                : {locationPrecision: existing.locationPrecision || ('private' as const)}),
+              metadata: {
+                ...(existing.metadata ?? {}),
+                ...(cleanMetric && !existing.metadata?.Followers ? {Followers: cleanMetric} : {}),
+                ...(finalLoc && !existing.metadata?.Location ? {Location: finalLoc} : {}),
+              },
+            };
+          } else {
+            upsertCheck(
+              {
+                platform: cleanPlatform,
+                category,
+                status: 'found',
+                url: vp.url.trim(),
+                handle: cleanHandle,
+                displayName: cleanDisplay,
+                bio: cleanBio || undefined,
+                highlights: highlights && highlights.length > 0 ? highlights : undefined,
+                summary: cleanBio || `Verified ${cleanPlatform} profile (${cleanHandle})`,
+                provider: 'Verified Web Search',
+                matchConfidence: 'corroborated',
+                disambiguationNote: undefined,
+                ...(cleanAssociated ? {associatedFrom: cleanAssociated} : {}),
+                ...(cleanLocation
+                  ? {
+                      locationLabel: cleanLocation,
+                      locationSource: cleanLocationSource || 'Public Profile',
+                      locationPrecision: /check-in|geotag|address/i.test(cleanLocationSource)
+                        ? ('exact_venue' as const)
+                        : ('city_region' as const),
+                    }
+                  : {locationPrecision: 'private' as const}),
+                metadata: {
+                  Handle: cleanHandle,
+                  ...(cleanDisplay ? {Name: cleanDisplay} : {}),
+                  ...(cleanMetric ? {Followers: cleanMetric} : {}),
+                  ...(cleanLocation ? {Location: cleanLocation} : {}),
+                  ...(cleanBio ? {Bio: cleanBio} : {}),
+                },
+              },
+              true
+            );
+          }
+        }
+      }
+    }
+    if (Array.isArray(parsed2.publicPostLocations)) {
+      for (const ppl of parsed2.publicPostLocations) {
+        if (typeof ppl?.locationText === 'string' && ppl.locationText.trim()) {
+          const plat = ppl.platform?.trim() || 'Public Social Post';
+          const cleanDate = ppl.publishedDate?.trim();
+          addClue({
+            source: `${plat} (Public Post)`,
+            platform: plat,
+            signalType: ppl.signalType === 'checkin_geotag' ? 'checkin_geotag' : 'public_post',
+            publishedAt: cleanDate && /^\d{4}-\d{2}/.test(cleanDate) ? cleanDate : undefined,
+            locationText: ppl.locationText.trim(),
+            confidence: ppl.confidence === 'high' ? 'high' : 'medium',
+            evidenceUrl:
+              ppl.postUrl?.trim() && /^https?:\/\//i.test(ppl.postUrl.trim())
+                ? ppl.postUrl.trim()
+                : groundingPass2.matches[0]?.url,
+            snippet: ppl.postSnippet?.trim(),
+          });
+        }
+      }
+    }
     if (Array.isArray(parsed2.locations)) {
       for (const loc of parsed2.locations) {
         if (typeof loc?.locationText === 'string' && loc.locationText.trim()) {
+          const cleanDate = loc.publishedDate?.trim();
           addClue({
-            source: loc.source?.trim() || 'Public Profile (Web Search)',
+            source: loc.source?.trim() || 'Verified Public Profile',
+            signalType: cleanDate ? 'public_post' : 'profile_bio',
+            publishedAt: cleanDate && /^\d{4}-\d{2}/.test(cleanDate) ? cleanDate : undefined,
             locationText: loc.locationText.trim(),
             confidence: loc.confidence === 'high' ? 'high' : 'medium',
             evidenceUrl: loc.evidenceUrl?.trim() || groundingPass2.matches[0]?.url,
@@ -1941,35 +3477,14 @@ Return ONLY valid JSON:
         }
       }
     }
-    if (typeof parsed2.instagramSummary === 'string' && parsed2.instagramSummary.trim()) {
-      const igIdx = updatedChecks.findIndex((c) => c.platform.toLowerCase() === 'instagram');
-      const igUrl = parsed2.instagramUrl?.trim() || `https://www.instagram.com/${encodeURIComponent(searchHandle)}/`;
-      const igEntry: PlatformPresence = {
-        platform: 'Instagram',
-        category: 'Social',
-        status: 'found',
-        url: igUrl,
-        summary: parsed2.instagramSummary.trim(),
-        provider: 'Google Search Grounding',
-        metadata: {
-          ...(parsed2.realName ? {Name: parsed2.realName} : {}),
-          Bio: parsed2.instagramSummary.trim(),
-        },
-      };
-      if (igIdx >= 0) {
-        if (updatedChecks[igIdx].status !== 'found') {
-          updatedChecks[igIdx] = igEntry;
-        }
-      } else {
-        updatedChecks.unshift(igEntry);
-      }
-    }
   }
 
-  // Pass 3: If no location found yet and a real full name was discovered, run an iterative alias follow-up pass
+  // Pass 3: Iterative follow-up if location still unknown & real name confirmed
   if (rawClues.length === 0 && discoveredRealName) {
-    const pass3Prompt = `Search public web results for "${discoveredRealName}" (associated with handle "${searchHandle}") to find any publicly stated city, state, country, or headquarters/residence location from public profiles, biographies, or news.
-ONLY report real publicly indexed locations. Return ONLY valid JSON:
+    const pass3Prompt = `Search authoritative public web results specifically for "${discoveredRealName}"${
+      hints?.preferredSite ? ` active on ${hints.preferredSite}` : ''
+    }${hints?.locationHint ? ` (${hints.locationHint})` : ''} to verify any publicly stated headquarters, residence city, or country.
+NEVER guess a location. Return ONLY valid JSON:
 {
   "locations": [
     {"source": "Source name", "locationText": "City, Country", "confidence": "medium", "snippet": "Context", "evidenceUrl": "URL"}
@@ -1990,7 +3505,8 @@ ONLY report real publicly indexed locations. Return ONLY valid JSON:
       for (const loc of parsed3.locations) {
         if (typeof loc?.locationText === 'string' && loc.locationText.trim()) {
           addClue({
-            source: loc.source?.trim() || 'Identity Alias Follow-up',
+            source: loc.source?.trim() || 'Identity Follow-up',
+            signalType: 'profile_bio',
             locationText: loc.locationText.trim(),
             confidence: 'medium',
             evidenceUrl: loc.evidenceUrl?.trim() || groundingPass3.matches[0]?.url,
@@ -2001,13 +3517,19 @@ ONLY report real publicly indexed locations. Return ONLY valid JSON:
     }
   }
 
-  // Pass 4: Also check any existing StackOverflow / web mention locations
+  // Pass 4: Also check verified Stack Overflow mention locations (only when handle/name actually matches)
+  const targetTokens = (discoveredRealName || rawQuery).toLowerCase().split(/\s+/).filter((t) => t.length >= 2);
   for (const wm of webMentions) {
     if (wm.source === 'Stack Overflow' && wm.snippet?.includes(' · ')) {
+      const titleLower = (wm.title || '').toLowerCase();
+      const matchesTarget = targetTokens.some((t) => titleLower.includes(t));
+      if (!matchesTarget) continue;
       const maybeLoc = wm.snippet.split(' · ').slice(1).join(' · ').trim();
       if (maybeLoc) {
         addClue({
           source: 'Stack Overflow Profile',
+          platform: 'Stack Overflow',
+          signalType: 'profile_bio',
           locationText: maybeLoc,
           confidence: 'medium',
           evidenceUrl: wm.url,
@@ -2016,10 +3538,11 @@ ONLY report real publicly indexed locations. Return ONLY valid JSON:
     }
   }
 
-  // Geocode discovered public locations into real map coordinates (max 5 unique places)
-  const topClues = rawClues.slice(0, 5);
+  // Geocode discovered public locations into real map coordinates (max 8 clues)
+  const topClues = rawClues.slice(0, 8);
   await Promise.allSettled(
     topClues.map(async (clue) => {
+      if (typeof clue.latitude === 'number' && typeof clue.longitude === 'number') return;
       const geo = await geocodePlaceName(clue.locationText);
       if (geo) {
         clue.latitude = geo.latitude;
@@ -2028,22 +3551,68 @@ ONLY report real publicly indexed locations. Return ONLY valid JSON:
       }
     })
   );
+
+  // If user specified a custom preferredSite domain (not a big social host), include it for domain resolution
+  if (hints?.preferredSite) {
+    const prefDom = hints.preferredSite.replace(/^www\./i, '').toLowerCase();
+    if (DOMAIN_REGEX.test(prefDom) && !MAJOR_SOCIAL_DOMAINS.has(prefDom)) {
+      discoveredWebsites.add(prefDom);
+    }
+  }
+
+  const corroboratedProfiles = updatedChecks.filter(
+    (c) => c.status === 'found' && c.matchConfidence === 'corroborated'
+  );
+  const uncorrelatedProfiles = updatedChecks.filter(
+    (c) => c.status === 'found' && c.matchConfidence === 'uncorrelated'
+  );
+
+  const activeConstraints = [
+    hints?.preferredSite ? `Platform Filter: ${hints.preferredSite}` : '',
+    hints?.locationHint ? `Location Lock: ${hints.locationHint}` : '',
+    hints?.targetName ? `Identity Constraint: ${hints.targetName}` : '',
+    hints?.metaUsernames?.length ? `Handle Constraints: ${hints.metaUsernames.join(', ')}` : '',
+  ].filter(Boolean);
+
+  const entityDisambiguation: InvestigationResult['entityDisambiguation'] = {
+    status: activeConstraints.length > 0 ? 'disambiguated_by_filter' : 'locked_target',
+    targetPersona: discoveredRealName || rawQuery,
+    corroboratedCount: corroboratedProfiles.length,
+    uncorrelatedCount: uncorrelatedProfiles.length,
+    activeConstraints,
+    summary:
+      activeConstraints.length > 0
+        ? `Strict entity disambiguation active. Locked target persona against ${activeConstraints.join(' · ')}. Corroborated ${corroboratedProfiles.length} verified profile(s) while isolating ${uncorrelatedProfiles.length} uncorrelated third-party account(s) sharing this username.`
+        : `Verified subject persona. Corroborated ${corroboratedProfiles.length} platform presence check(s).`,
+  };
+
   return {
     profileLocations: topClues,
     extraMentions,
     updatedChecks,
+    verifiedWebsites: Array.from(discoveredWebsites),
+    entityDisambiguation,
   };
 }
 
-async function searchOpenWebMentions(rawQuery: string): Promise<WebMentionItem[]> {
+async function searchOpenWebMentions(rawQuery: string, hints?: SearchTargetHints): Promise<WebMentionItem[]> {
   const q = rawQuery.replace(/^@+/, '').trim();
   if (q.length < 2) return [];
-  const encoded = encodeURIComponent(q);
+
+  const searchTerms = [
+    hints?.targetName?.trim(),
+    hints?.locationHint?.trim(),
+    !hints?.targetName && hints?.preferredSite?.trim() ? hints.preferredSite.trim() : '',
+  ].filter(Boolean);
+
+  const queryWithContext = searchTerms.length > 0 ? `${q} ${searchTerms[0]}` : q;
+  const encoded = encodeURIComponent(queryWithContext);
+  const bareEncoded = encodeURIComponent(q);
 
   const [wikiRes, bskyRes, hnRes, soRes, ghRes] = await Promise.allSettled([
-    // Wikipedia OpenSearch
+    // Wikipedia OpenSearch (use targetName if available, to avoid pulling unrelated celebrities)
     fetchJsonWithTimeout<[string, string[], string[], string[]]>(
-      `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encoded}&limit=4&format=json`
+      `https://en.wikipedia.org/w/api.php?action=opensearch&search=${hints?.targetName ? encodeURIComponent(hints.targetName) : bareEncoded}&limit=4&format=json`
     ),
     // Bluesky global actor search
     fetchJsonWithTimeout<{
@@ -2053,14 +3622,18 @@ async function searchOpenWebMentions(rawQuery: string): Promise<WebMentionItem[]
     fetchJsonWithTimeout<{
       hits?: Array<{title?: string; story_title?: string; url?: string; objectID: string; author?: string; num_comments?: number}>;
     }>(`https://hn.algolia.com/api/v1/search?query=${encoded}&hitsPerPage=4`),
-    // StackOverflow user search
-    fetchJsonWithTimeout<{
-      items?: Array<{display_name: string; reputation: number; link: string; location?: string}>;
-    }>(`https://api.stackexchange.com/2.3/users?order=desc&sort=reputation&inname=${encoded}&pagesize=3&site=stackoverflow`),
-    // GitHub user search
-    fetchJsonWithTimeout<{
-      items?: Array<{login: string; html_url: string}>;
-    }>(`https://api.github.com/search/users?q=${encoded}&per_page=3`),
+    // StackOverflow user search - skip if searching specifically on TikTok, WhatsApp, etc.
+    hints?.preferredSite && !/github|dev|stack|code/i.test(hints.preferredSite)
+      ? Promise.resolve({items: []})
+      : fetchJsonWithTimeout<{
+          items?: Array<{display_name: string; reputation: number; link: string; location?: string}>;
+        }>(`https://api.stackexchange.com/2.3/users?order=desc&sort=reputation&inname=${bareEncoded}&pagesize=3&site=stackoverflow`),
+    // GitHub user search - skip if searching specifically on TikTok, WhatsApp, etc.
+    hints?.preferredSite && !/github|dev|code/i.test(hints.preferredSite)
+      ? Promise.resolve({items: []})
+      : fetchJsonWithTimeout<{
+          items?: Array<{login: string; html_url: string}>;
+        }>(`https://api.github.com/search/users?q=${bareEncoded}&per_page=3`),
   ]);
 
   const items: WebMentionItem[] = [];
@@ -2069,15 +3642,22 @@ async function searchOpenWebMentions(rawQuery: string): Promise<WebMentionItem[]
     const [, titles, snippets, urls] = wikiRes.value;
     if (Array.isArray(titles)) {
       titles.forEach((title, i) => {
-        if (urls?.[i]) {
-          items.push({
-            source: 'Wikipedia',
-            category: 'Encyclopedia',
-            title,
-            snippet: snippets?.[i] || 'Encyclopedia entry',
-            url: urls[i],
-          });
+        if (!urls?.[i]) return;
+        // If targetName constraint exists, ensure Wikipedia entry actually matches the target, not an arbitrary celebrity
+        if (hints?.targetName) {
+          const normTarget = hints.targetName.toLowerCase();
+          const normTitle = title.toLowerCase();
+          if (!normTitle.includes(normTarget) && !normTarget.includes(normTitle)) {
+            return;
+          }
         }
+        items.push({
+          source: 'Wikipedia',
+          category: 'Encyclopedia',
+          title,
+          snippet: snippets?.[i] || 'Encyclopedia entry',
+          url: urls[i],
+        });
       });
     }
   }
@@ -2206,27 +3786,136 @@ async function runGeminiSearchGrounding(promptText: string, imagePart?: {mimeTyp
 
   const rawText = typeof response?.text === 'string' ? response.text.trim() : undefined;
   return {
-    summary: rawText ? rawText.slice(0, 600) : undefined,
+    summary: rawText ? rawText.slice(0, 6000) : undefined,
     queries,
     matches: matches.slice(0, 8),
   };
 }
 
-async function lookupPublicRecords(rawQuery: string, detectedType: TargetType): Promise<{
+async function verifySocialSpecsViaGrounding(specs: ParsedMetaHandleSpec[]): Promise<PlatformPresence[]> {
+  if (specs.length === 0) return [];
+  const prompt = `Verify whether the following exact social media accounts publicly exist via Google Search and extract their genuine public profile details and any publicly shared location (if location sharing / city / venue / check-in is visible):
+${specs.map((s) => `- ${s.platform}: @${s.handle} (${s.url})`).join('\n')}
+
+RULES:
+1. Return ONLY accounts that actually appear in live Google Search results for those exact handles.
+2. NEVER invent follower counts, bios, names, or locations. Leave location empty string if location is private/not publicly disclosed.
+Return ONLY valid JSON:
+{
+  "profiles": [
+    {
+      "platform": "Instagram | Facebook | Threads | X | TikTok | LinkedIn | YouTube",
+      "handle": "@handle",
+      "found": true,
+      "displayName": "Public display name",
+      "url": "https://...",
+      "bio": "Public bio or description",
+      "followersOrMetric": "Follower/subscriber metric if shown",
+      "location": "Publicly disclosed city, venue, check-in, or business address if visible, else empty string",
+      "locationSource": "Profile Location Field | Public Post Check-In / Geotag | Business Address | empty string",
+      "highlights": ["Recent topic or highlight"]
+    }
+  ]
+}`;
+
+  const grounded = await runGeminiSearchGrounding(prompt);
+  if (!grounded.summary) return [];
+
+  const stripped = grounded.summary
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/```$/i, '')
+    .trim();
+  const jsonMatch = stripped.match(/\{[\s\S]*\}/);
+  if (!jsonMatch) return [];
+
+  try {
+    const parsed = JSON.parse(jsonMatch[0]) as {
+      profiles?: Array<{
+        platform?: string;
+        handle?: string;
+        found?: boolean;
+        displayName?: string;
+        url?: string;
+        bio?: string;
+        followersOrMetric?: string;
+        location?: string;
+        locationSource?: string;
+        highlights?: string[];
+      }>;
+    };
+    const out: PlatformPresence[] = [];
+    for (const p of parsed.profiles ?? []) {
+      if (!p || p.found === false || !p.platform) continue;
+      const specMatch = specs.find((s) => s.platform.toLowerCase() === p.platform!.toLowerCase());
+      const finalUrl = p.url && /^https?:\/\//i.test(p.url) ? p.url : specMatch?.url || '';
+      if (!finalUrl) continue;
+      const cleanHandle = p.handle?.trim() || (specMatch ? `@${specMatch.handle}` : '');
+      const cleanBio = p.bio?.trim() || undefined;
+      const cleanDisplay = p.displayName?.trim() || cleanHandle || p.platform;
+      const cleanMetric = p.followersOrMetric?.trim();
+      const bioFallbackLoc = !p.location?.trim() ? extractPublicLocationFromText(cleanBio) : null;
+      const cleanLocation = p.location?.trim() || bioFallbackLoc?.locationLabel || '';
+      const cleanLocationSource = p.location?.trim()
+        ? (p.locationSource?.trim() || 'Public Profile / Post Geotag')
+        : (bioFallbackLoc?.locationSource || '');
+      const highlights = Array.isArray(p.highlights)
+        ? p.highlights.filter((h): h is string => typeof h === 'string' && h.trim().length > 0).slice(0, 3)
+        : undefined;
+      out.push({
+        platform: p.platform.trim(),
+        category: specMatch?.category || 'Social',
+        status: 'found',
+        url: finalUrl,
+        handle: cleanHandle,
+        displayName: cleanDisplay,
+        bio: cleanBio,
+        highlights: highlights && highlights.length > 0 ? highlights : undefined,
+        summary: cleanBio || `Verified ${p.platform} account (${cleanHandle})`,
+        provider: 'Verified Web Search',
+        ...(cleanLocation
+          ? {
+              locationLabel: cleanLocation,
+              locationSource: cleanLocationSource || 'Public Profile',
+              locationPrecision: /check-in|geotag|address/i.test(cleanLocationSource)
+                ? ('exact_venue' as const)
+                : ('city_region' as const),
+            }
+          : {locationPrecision: 'private' as const}),
+        metadata: {
+          ...(cleanHandle ? {Handle: cleanHandle} : {}),
+          ...(cleanDisplay ? {Name: cleanDisplay} : {}),
+          ...(cleanMetric ? {Followers: cleanMetric} : {}),
+          ...(cleanLocation ? {Location: cleanLocation} : {}),
+          ...(cleanBio ? {Bio: cleanBio} : {}),
+        },
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function lookupPublicRecords(
+  rawQuery: string,
+  detectedType: TargetType,
+  hints?: SearchTargetHints
+): Promise<{
   records: PublicRecordCheck[];
   portraits: SubjectPortrait[];
 }> {
-  const clean = rawQuery.replace(/^@+/, '').trim();
+  const clean = (hints?.targetName?.trim() || rawQuery).replace(/^@+/, '').trim();
   const records: PublicRecordCheck[] = [];
   const portraits: SubjectPortrait[] = [];
   if (clean.length < 2) return {records, portraits};
 
   let searchTerm = clean;
-  if (detectedType === 'email' && clean.includes('@')) {
+  if (detectedType === 'email' && clean.includes('@') && !hints?.targetName) {
     searchTerm = clean.split('@')[0].replace(/[._-]+/g, ' ');
-  } else if (detectedType === 'domain') {
+  } else if (detectedType === 'domain' && !hints?.targetName) {
     searchTerm = clean.split('.')[0];
-  } else if (detectedType === 'url') {
+  } else if (detectedType === 'url' && !hints?.targetName) {
     try {
       searchTerm = new URL(clean).hostname.replace(/^www\./, '').split('.')[0];
     } catch {
@@ -2411,10 +4100,36 @@ async function lookupPublicRecords(rawQuery: string, detectedType: TargetType): 
     });
   }
 
-  // 4. Wikipedia Biography & Portrait Lookup
-  if (wikiRes.status === 'fulfilled' && wikiRes.value?.query?.pages) {
+  // 4. Wikipedia Biography & Portrait Lookup (strict entity disambiguation; never hijack filtered handle lookups)
+  const hasMultiWordTarget = nameTokens.length >= 2;
+  const hasSocialFilterOnly = Boolean(
+    hints?.preferredSite &&
+      /tiktok|whatsapp|wa\.me|instagram|facebook|threads|x\.com|twitter|snapchat|telegram|reddit|discord|twitch/i.test(
+        hints.preferredSite
+      ) &&
+      !hints?.targetName
+  );
+  if (!hasSocialFilterOnly && (hasMultiWordTarget || hints?.targetName) && wikiRes.status === 'fulfilled' && wikiRes.value?.query?.pages) {
     const pages = Object.values(wikiRes.value.query.pages);
+    const searchTokens = searchTerm.toLowerCase().split(/\s+/).filter((t) => t.length >= 3);
+    const locTokens = (hints?.locationHint || '')
+      .toLowerCase()
+      .split(/[\s,]+/)
+      .filter((t) => t.length >= 3);
+
     for (const p of pages.slice(0, 2)) {
+      const titleLower = (p.title || '').toLowerCase();
+      const hay = `${titleLower} ${p.extract || ''}`.toLowerCase();
+      const matchedTokens = searchTokens.filter((t) => hay.includes(t)).length;
+      if (searchTokens.length >= 2) {
+        if (matchedTokens < 2 && !hay.includes(searchTerm.toLowerCase())) continue;
+      } else if (titleLower !== searchTerm.toLowerCase()) {
+        continue;
+      }
+      // If locationHint is specified, require location corroboration unless title is exact match and there's no conflicting bio
+      if (locTokens.length > 0 && !locTokens.some((lt) => hay.includes(lt))) {
+        continue;
+      }
       if (p.thumbnail?.source) {
         portraits.push({
           source: 'Wikipedia Commons',
@@ -3751,6 +5466,24 @@ function computeThreatAssessment(partial: Omit<InvestigationResult, 'entities' |
     }
   }
 
+  if (partial.threatIntel && partial.threatIntel.matches.length > 0) {
+    const ti = partial.threatIntel;
+    if (ti.activeMalwareMatches > 0) {
+      const hasCritical = ti.matches.some((m) => m.severity === 'critical');
+      riskScore += hasCritical ? 55 : 40;
+      botProbability += 35;
+    }
+    if (ti.cisaKevMatches > 0) {
+      riskScore += Math.min(30, ti.cisaKevMatches * 15);
+      indicators.push(`CISA KEV actively exploited vulnerability match (${ti.cisaKevMatches} CVE)`);
+    }
+    for (const m of ti.matches.slice(0, 4)) {
+      indicators.push(
+        `Live Threat Feed Hit (${m.feedSource}): ${m.ioc} flagged for ${m.malwareFamily || m.threatType}`
+      );
+    }
+  }
+
   const finalScore = Math.max(0, Math.min(100, riskScore));
   const threatLevel: ThreatAssessment['threatLevel'] =
     finalScore >= 75
@@ -3883,7 +5616,7 @@ function buildMultiHopGraph(partial: Omit<InvestigationResult, 'entities' | 'thr
   }
 
   for (const p of partial.usernameChecks ?? []) {
-    if (p.status === 'found') {
+    if (p.status === 'found' && p.matchConfidence !== 'uncorrelated') {
       const pId = `social:${p.platform}`;
       addNode({
         id: pId,
@@ -3891,7 +5624,7 @@ function buildMultiHopGraph(partial: Omit<InvestigationResult, 'entities' | 'thr
         type: 'social',
         hopDepth: 1,
         relation: `${p.category} Account`,
-        confidence: 85,
+        confidence: p.matchConfidence === 'corroborated' ? 95 : 85,
       });
       addLink(rootId, pId, 'Verified Profile');
     }
@@ -4025,12 +5758,59 @@ function buildMultiHopGraph(partial: Omit<InvestigationResult, 'entities' | 'thr
 async function investigateTarget(
   rawTarget: string,
   explicitType?: TargetType,
-  correlatedIps: string[] = []
+  correlatedIps: string[] = [],
+  hints?: SearchTargetHints
 ): Promise<InvestigationResult> {
   const started = Date.now();
   let target = rawTarget.trim();
-  const detectedType = explicitType ?? detectTargetType(target);
   const warnings: string[] = [];
+
+  // Integrated Face / Photo Search ingestion if provided in Advanced Filters
+  let faceIntel: InvestigationResult['faceIntel'];
+  let faceDerivedPortraits: SubjectPortrait[] = [];
+  let faceDerivedProfiles: PlatformPresence[] = [];
+  let workingHints: SearchTargetHints | undefined = hints ? {...hints} : undefined;
+
+  if (workingHints?.facePhoto?.dataBase64) {
+    try {
+      const ingested = await ingestHintFacePhoto({
+        facePhoto: workingHints.facePhoto,
+        analyzeUploadedFileFn: analyzeUploadedFile,
+      });
+      faceIntel = ingested.faceIntel;
+      faceDerivedPortraits = ingested.portraits;
+      faceDerivedProfiles = ingested.discoveredMatches;
+      if ((!target || target === 'Visual Subject') && ingested.derivedTarget) {
+        target = ingested.derivedTarget;
+      } else if ((!target || target === 'Visual Subject') && workingHints.targetName) {
+        target = workingHints.targetName.trim();
+      } else if (!target) {
+        target = 'Visual Subject';
+      }
+      if (!workingHints.locationHint && ingested.derivedLocation) {
+        workingHints.locationHint = ingested.derivedLocation;
+      }
+      if (!workingHints.targetName && ingested.derivedTarget && detectTargetType(ingested.derivedTarget) === 'username') {
+        workingHints.targetName = ingested.derivedTarget;
+      }
+    } catch (err) {
+      warnings.push(
+        err instanceof Error ? `Face photo filter note: ${err.message}` : 'Face photo processing skipped.'
+      );
+      if (!target) {
+        target = workingHints.targetName?.trim() || 'Visual Subject';
+      }
+    }
+  }
+
+  if (!target && workingHints?.targetName?.trim()) {
+    target = workingHints.targetName.trim();
+  }
+  if (!target && workingHints?.ipAddress?.trim()) {
+    target = workingHints.ipAddress.trim();
+  }
+
+  const detectedType = explicitType ?? detectTargetType(target);
 
   if (detectedType === 'domain') {
     target = target.replace(/^https?:\/\//i, '').split('/')[0].split(':')[0].toLowerCase();
@@ -4056,6 +5836,7 @@ async function investigateTarget(
   let macIntel: MacAddressIntel | undefined;
 
   let profileLocations: UsernameLocationClue[] | undefined;
+  let entityDisambiguation: InvestigationResult['entityDisambiguation'];
 
   if (detectedType === 'domain' || detectedType === 'url') {
     let domain = target.toLowerCase();
@@ -4070,12 +5851,13 @@ async function investigateTarget(
     }
 
     const brandSlug = domain.split('.')[0];
+    const domainSocialAnchors: ExtractedSocialAnchor[] = [];
     const [dnsSettled, rdapSettled, subSettled, httpSettled, waybackSettled, mentionsSettled, userSettled] =
       await Promise.allSettled([
         lookupDomainDns(domain),
         lookupRdapDomain(domain),
         lookupSubdomains(domain),
-        probeHttpSurface(probeUrl),
+        probeHttpSurface(probeUrl, domainSocialAnchors),
         lookupWayback(domain),
         searchOpenWebMentions(domain),
         USERNAME_REGEX.test(brandSlug) ? lookupUsernamePlatforms(brandSlug) : Promise.resolve([]),
@@ -4089,8 +5871,31 @@ async function investigateTarget(
     if (httpSettled.status === 'fulfilled') httpSurface = httpSettled.value;
     if (waybackSettled.status === 'fulfilled') wayback = waybackSettled.value;
     if (mentionsSettled.status === 'fulfilled') webMentions = mentionsSettled.value;
-    if (userSettled.status === 'fulfilled' && userSettled.value.length > 0) {
-      usernameChecks = userSettled.value;
+    const baseChecks = userSettled.status === 'fulfilled' ? [...userSettled.value] : [];
+    for (const anchor of domainSocialAnchors) {
+      const existingIdx = baseChecks.findIndex((c) => c.platform.toLowerCase() === anchor.platform.toLowerCase());
+      const anchorEntry: PlatformPresence = {
+        platform: anchor.platform,
+        category: anchor.category,
+        status: 'found',
+        url: anchor.url,
+        handle: anchor.handle,
+        displayName: httpSurface?.title || domain,
+        bio: `Official social profile linked directly from ${domain}`,
+        summary: `Verified official link on ${domain}${anchor.handle ? ` (${anchor.handle})` : ''}`,
+        provider: 'Website HTML Cross-Link',
+        metadata: anchor.handle ? {Handle: anchor.handle} : undefined,
+      };
+      if (existingIdx >= 0) {
+        if (baseChecks[existingIdx].status !== 'found') {
+          baseChecks[existingIdx] = anchorEntry;
+        }
+      } else {
+        baseChecks.unshift(anchorEntry);
+      }
+    }
+    if (baseChecks.length > 0) {
+      usernameChecks = baseChecks;
     }
 
     const firstIp = dnsResult?.records.find((r) => r.type === 'A' || r.type === 'AAAA')?.data;
@@ -4119,7 +5924,7 @@ async function investigateTarget(
     const [emailSettled, userSettled, mentionsSettled] = await Promise.allSettled([
       lookupEmailIntel(target),
       USERNAME_REGEX.test(localHandle) ? lookupUsernamePlatforms(localHandle) : Promise.resolve([]),
-      searchOpenWebMentions(target),
+      searchOpenWebMentions(target, workingHints),
     ]);
     if (emailSettled.status === 'fulfilled') {
       emailIntel = emailSettled.value.emailIntel;
@@ -4133,29 +5938,70 @@ async function investigateTarget(
       usernameChecks = userSettled.value;
     }
     if (mentionsSettled.status === 'fulfilled') webMentions = mentionsSettled.value;
+
+    // Resolve associated social profiles & public location signals for personal email handles
+    const genericRoleLocal = /^(info|admin|support|contact|hello|sales|help|noreply|no-reply|billing|security|abuse|team|office)$/i;
+    if (!genericRoleLocal.test(localHandle) || workingHints?.targetName?.trim() || (workingHints?.metaUsernames?.length ?? 0) > 0) {
+      try {
+        const emailHunt = await huntUsernamePublicLocations({
+          rawQuery: workingHints?.targetName?.trim() || localHandle,
+          handleSlug: localHandle,
+          usernameChecks: usernameChecks ?? [],
+          discoveredSites: [],
+          webMentions: webMentions ?? [],
+          hints: workingHints,
+        });
+        usernameChecks = emailHunt.updatedChecks;
+        if (emailHunt.entityDisambiguation) {
+          entityDisambiguation = emailHunt.entityDisambiguation;
+        }
+        if (emailHunt.profileLocations.length > 0) {
+          profileLocations = emailHunt.profileLocations;
+        }
+        if (emailHunt.extraMentions.length > 0) {
+          const seenUrls = new Set((webMentions ?? []).map((m) => m.url));
+          const mergedMentions = [...(webMentions ?? [])];
+          for (const em of emailHunt.extraMentions) {
+            if (em.url && !seenUrls.has(em.url)) {
+              seenUrls.add(em.url);
+              mergedMentions.push(em);
+            }
+          }
+          webMentions = mergedMentions;
+        }
+      } catch {
+        // non-fatal social enrichment on email
+      }
+    }
   } else if (detectedType === 'username') {
     const rawQuery = target.replace(/^@+/, '').trim();
-    if (rawQuery.length < 2 || rawQuery.length > 60) {
-      throw new Error('Please enter a name or username between 2 and 60 characters.');
+    if (rawQuery.length < 2 || rawQuery.length > 80) {
+      throw new Error('Please enter a name or username between 2 and 80 characters.');
     }
     const handleSlug = rawQuery.replace(/\s+/g, '').replace(/[^a-zA-Z0-9._-]/g, '');
-    const [userSettled, sitesSettled, mentionsSettled] = await Promise.allSettled([
+    const mentionQuery = workingHints?.targetName?.trim() || rawQuery;
+    const [userSettled, mentionsSettled] = await Promise.allSettled([
       USERNAME_REGEX.test(handleSlug) ? lookupUsernamePlatforms(handleSlug) : Promise.resolve([]),
-      findMatchingWebsites(rawQuery),
-      searchOpenWebMentions(rawQuery),
+      searchOpenWebMentions(mentionQuery, workingHints),
     ]);
     if (userSettled.status === 'fulfilled') usernameChecks = userSettled.value;
-    if (sitesSettled.status === 'fulfilled') discoveredSites = sitesSettled.value;
     if (mentionsSettled.status === 'fulfilled') webMentions = mentionsSettled.value;
 
     const locRes = await huntUsernamePublicLocations({
       rawQuery,
       handleSlug,
       usernameChecks: usernameChecks ?? [],
-      discoveredSites: discoveredSites ?? [],
+      discoveredSites: [],
       webMentions: webMentions ?? [],
+      hints: workingHints,
     });
     usernameChecks = locRes.updatedChecks;
+    if (locRes.entityDisambiguation) {
+      entityDisambiguation = locRes.entityDisambiguation;
+    }
+    if (locRes.verifiedWebsites.length > 0) {
+      discoveredSites = await resolveVerifiedDomains(locRes.verifiedWebsites);
+    }
     if (locRes.extraMentions.length > 0) {
       const seenUrls = new Set((webMentions ?? []).map((m) => m.url));
       const mergedMentions = [...(webMentions ?? [])];
@@ -4169,6 +6015,75 @@ async function investigateTarget(
     }
     if (locRes.profileLocations.length > 0) {
       profileLocations = locRes.profileLocations;
+    }
+
+    // Inbuilt 24/7 Social-to-IP & Location Geolocator:
+    // Automatically resolves the IP address and IP geolocation of the target's linked website or found social media platform,
+    // explicitly tagged with its infrastructure role so hosting servers (e.g. VPS Hostafrica) are not misidentified as personal GPS.
+    let candidateIpOrHost: {
+      value: string;
+      attribution: string;
+      host?: string;
+      locationRole: GeoIpSummary['locationRole'];
+    } | null = null;
+    if (workingHints?.ipAddress && net.isIP(workingHints.ipAddress.trim()) !== 0 && !isPrivateOrReservedIp(workingHints.ipAddress.trim())) {
+      candidateIpOrHost = {
+        value: workingHints.ipAddress.trim(),
+        attribution: 'Correlated Public IP Hint',
+        locationRole: 'target_direct_ip',
+      };
+    } else if (discoveredSites && discoveredSites.length > 0) {
+      const siteWithIp = discoveredSites.find((s) => net.isIP(s.ip) !== 0 && !isPrivateOrReservedIp(s.ip));
+      if (siteWithIp) {
+        candidateIpOrHost = {
+          value: siteWithIp.ip,
+          attribution: `Linked Website Hosting Server (${siteWithIp.domain}) — Infrastructure IP, Not User Physical GPS`,
+          host: siteWithIp.domain,
+          locationRole: 'hosting_server',
+        };
+      }
+    }
+
+    if (!candidateIpOrHost && usernameChecks && usernameChecks.length > 0) {
+      const bestSocial =
+        usernameChecks.find(
+          (c) => c.status === 'found' && c.matchConfidence !== 'uncorrelated' && /^https?:\/\//i.test(c.url)
+        ) ?? usernameChecks.find((c) => c.status === 'found' && /^https?:\/\//i.test(c.url));
+      if (bestSocial) {
+        try {
+          const socialHost = new URL(bestSocial.url).hostname.toLowerCase();
+          if (DOMAIN_REGEX.test(socialHost) && !isBlockedHostname(socialHost)) {
+            candidateIpOrHost = {
+              value: bestSocial.url,
+              attribution: `Verified Social Platform Host (${bestSocial.platform} · ${socialHost}) — Platform Server, Not User Physical GPS`,
+              host: socialHost,
+              locationRole: 'social_platform_cdn',
+            };
+          }
+        } catch {
+          // ignore malformed url
+        }
+      }
+    }
+
+    if (candidateIpOrHost) {
+      try {
+        const resolvedIpRes = await resolveTargetIpGeolocationSecure(candidateIpOrHost.value);
+        geoIp = {
+          ...resolvedIpRes.geoIp,
+          resolvedHost: candidateIpOrHost.host ?? resolvedIpRes.resolvedHost,
+          attribution: candidateIpOrHost.attribution,
+          locationRole: candidateIpOrHost.locationRole,
+        };
+        if (!rdap && resolvedIpRes.rdap) {
+          rdap = resolvedIpRes.rdap;
+        }
+        if (!ipOsint && resolvedIpRes.ipOsint) {
+          ipOsint = resolvedIpRes.ipOsint;
+        }
+      } catch {
+        // non-fatal automatic IP resolution
+      }
     }
   } else if (detectedType === 'mpesa' || detectedType === 'phone') {
     let rawText = target;
@@ -4297,11 +6212,199 @@ async function investigateTarget(
         ? transactionIntel.senderName || transactionIntel.recipientName || transactionIntel.senderPhone || target
         : target;
     try {
-      const recRes = await lookupPublicRecords(recQuery, detectedType);
+      const recRes = await lookupPublicRecords(recQuery, detectedType, workingHints);
       if (recRes.records.length > 0) publicRecords = recRes.records;
       if (recRes.portraits.length > 0) subjectPortraits.push(...recRes.portraits);
     } catch {
       // non-fatal public record lookup
+    }
+  }
+
+  // Merge face-search derived matches and portraits
+  if (faceDerivedPortraits.length > 0) {
+    subjectPortraits.unshift(...faceDerivedPortraits);
+  }
+  if (faceDerivedProfiles.length > 0) {
+    const baseChecks = [...(usernameChecks ?? [])];
+    for (const fp of faceDerivedProfiles) {
+      if (!baseChecks.some((u) => u.url.toLowerCase() === fp.url.toLowerCase())) {
+        baseChecks.unshift(fp);
+      }
+    }
+    usernameChecks = baseChecks;
+  }
+
+  // Autonomous Multi-Hop Enrichment + Live Malware Repository Correlation
+  const autonomousPivot = await executeAutonomousPivots({
+    target,
+    detectedType,
+    hints: workingHints,
+    dns: dnsResult,
+    rdap,
+    geoIp,
+    ipOsint,
+    subdomains,
+    usernameChecks,
+    discoveredSites,
+    emailIntel,
+    hashIntel,
+    macIntel,
+    lookupGeoIpFn: lookupGeoIp,
+    lookupRdapIpFn: lookupRdapIp,
+    lookupIpOsintFn: lookupIpOsint,
+    lookupDomainDnsFn: lookupDomainDns,
+    lookupRdapDomainFn: lookupRdapDomain,
+    lookupUsernamePlatformsFn: lookupUsernamePlatforms,
+    verifySocialSpecsFn: verifySocialSpecsViaGrounding,
+    isPrivateOrReservedIpFn: isPrivateOrReservedIp,
+  });
+
+  geoIp = autonomousPivot.geoIp ?? geoIp;
+  rdap = autonomousPivot.rdap ?? rdap;
+  ipOsint = autonomousPivot.ipOsint ?? ipOsint;
+  dnsResult = autonomousPivot.dns ?? dnsResult;
+  usernameChecks = autonomousPivot.usernameChecks ?? usernameChecks;
+  const threatIntel = autonomousPivot.threatIntel;
+  const autonomousLog = autonomousPivot.autonomousLog;
+
+  // Merge uploaded photo EXIF Geotags & Visual Landmarks into profileLocations for unified mapping & timeline
+  if (faceIntel) {
+    const photoLocs: UsernameLocationClue[] = [...(profileLocations ?? [])];
+    const seenPhotoLocs = new Set(
+      photoLocs.map((l) => `${l.locationText.toLowerCase()}::${l.signalType || 'profile_bio'}`)
+    );
+    for (const fc of faceIntel.allLocationClues ?? (faceIntel.exifLocation ? [faceIntel.exifLocation] : [])) {
+      const sigType: UsernameLocationClue['signalType'] =
+        fc.signalType === 'exif_geotag'
+          ? 'exif_geotag'
+          : fc.signalType === 'landmark'
+            ? 'landmark'
+            : 'profile_bio';
+      const key = `${fc.label.toLowerCase()}::${sigType}`;
+      if (!seenPhotoLocs.has(key)) {
+        seenPhotoLocs.add(key);
+        photoLocs.push({
+          source: fc.source,
+          locationText: fc.label,
+          confidence: sigType === 'exif_geotag' ? 'high' : 'medium',
+          signalType: sigType,
+          publishedAt: fc.publishedAt ?? faceIntel.captureTimestamp,
+          ...(typeof fc.lat === 'number' && typeof fc.lng === 'number'
+            ? {latitude: fc.lat, longitude: fc.lng}
+            : {}),
+        });
+      }
+    }
+    if (photoLocs.length > 0) {
+      profileLocations = photoLocs;
+    }
+  }
+
+  // Sync & geocode any public locations discovered across active social accounts (including post-pivot Meta/cross-linked accounts)
+  if ((usernameChecks && usernameChecks.length > 0) || (profileLocations && profileLocations.length > 0)) {
+    const mergedLocs: UsernameLocationClue[] = [...(profileLocations ?? [])];
+    const seenLocKeys = new Set(
+      mergedLocs.map(
+        (l) => `${l.locationText.toLowerCase()}::${(l.publishedAt || '').slice(0, 10)}::${l.signalType || 'profile_bio'}`
+      )
+    );
+    const geocodeCache = new Map<string, {latitude: number; longitude: number; resolvedAddress: string} | null>();
+
+    for (const l of mergedLocs) {
+      if (typeof l.latitude === 'number' && typeof l.longitude === 'number') {
+        geocodeCache.set(l.locationText.toLowerCase(), {
+          latitude: l.latitude,
+          longitude: l.longitude,
+          resolvedAddress: l.resolvedAddress || l.locationText,
+        });
+      }
+    }
+
+    const toGeocode = new Set<string>();
+    for (const acct of usernameChecks ?? []) {
+      if (acct.status !== 'found' || acct.matchConfidence === 'uncorrelated') continue;
+      for (const pc of acct.publicPostClues ?? []) {
+        const pcKey = `${pc.locationText.toLowerCase()}::${(pc.publishedAt || '').slice(0, 10)}::${pc.signalType || 'public_post'}`;
+        if (!seenLocKeys.has(pcKey) && mergedLocs.length < 10) {
+          seenLocKeys.add(pcKey);
+          mergedLocs.push(pc);
+        }
+        if ((typeof pc.latitude !== 'number' || typeof pc.longitude !== 'number') && !geocodeCache.has(pc.locationText.toLowerCase())) {
+          toGeocode.add(pc.locationText);
+        }
+      }
+      const locText =
+        acct.locationLabel?.trim() ||
+        (typeof acct.metadata?.Location === 'string' ? acct.metadata.Location.trim() : '');
+      if (!locText) {
+        if (!acct.locationPrecision) acct.locationPrecision = 'private';
+        continue;
+      }
+      acct.locationLabel = locText;
+      if (!acct.locationSource) acct.locationSource = 'Profile Location Field';
+      if (!acct.locationPrecision || acct.locationPrecision === 'private') {
+        acct.locationPrecision = 'city_region';
+      }
+
+      const locKey = `${locText.toLowerCase()}::::profile_bio`;
+      if (!seenLocKeys.has(locKey) && mergedLocs.length < 10) {
+        seenLocKeys.add(locKey);
+        mergedLocs.push({
+          source: `${acct.platform} (${acct.locationSource})`,
+          platform: acct.platform,
+          signalType: acct.locationSource?.toLowerCase().includes('post') ? 'public_post' : 'profile_bio',
+          locationText: locText,
+          confidence: acct.locationPrecision === 'exact_venue' ? 'high' : 'medium',
+          evidenceUrl: acct.url,
+          snippet: acct.bio ? acct.bio.slice(0, 140) : acct.summary,
+          ...(typeof acct.latitude === 'number' && typeof acct.longitude === 'number'
+            ? {latitude: acct.latitude, longitude: acct.longitude, resolvedAddress: acct.resolvedAddress}
+            : {}),
+        });
+      }
+
+      if ((typeof acct.latitude !== 'number' || typeof acct.longitude !== 'number') && !geocodeCache.has(locText.toLowerCase())) {
+        toGeocode.add(locText);
+      }
+    }
+
+    for (const clue of mergedLocs) {
+      if ((typeof clue.latitude !== 'number' || typeof clue.longitude !== 'number') && !geocodeCache.has(clue.locationText.toLowerCase())) {
+        toGeocode.add(clue.locationText);
+      }
+    }
+
+    await Promise.allSettled(
+      Array.from(toGeocode)
+        .slice(0, 8)
+        .map(async (place) => {
+          const geo = await geocodePlaceName(place);
+          geocodeCache.set(place.toLowerCase(), geo);
+        })
+    );
+
+    for (const clue of mergedLocs) {
+      const cached = geocodeCache.get(clue.locationText.toLowerCase());
+      if (cached && (typeof clue.latitude !== 'number' || typeof clue.longitude !== 'number')) {
+        clue.latitude = cached.latitude;
+        clue.longitude = cached.longitude;
+        clue.resolvedAddress = cached.resolvedAddress;
+      }
+    }
+
+    for (const acct of usernameChecks ?? []) {
+      if (acct.status === 'found' && acct.locationLabel) {
+        const cached = geocodeCache.get(acct.locationLabel.toLowerCase());
+        if (cached && (typeof acct.latitude !== 'number' || typeof acct.longitude !== 'number')) {
+          acct.latitude = cached.latitude;
+          acct.longitude = cached.longitude;
+          acct.resolvedAddress = cached.resolvedAddress;
+        }
+      }
+    }
+
+    if (mergedLocs.length > 0) {
+      profileLocations = mergedLocs;
     }
   }
 
@@ -4313,7 +6416,7 @@ async function investigateTarget(
     });
   }
   for (const acct of usernameChecks ?? []) {
-    if (acct.status === 'found' && acct.avatarUrl) {
+    if (acct.status === 'found' && acct.avatarUrl && acct.matchConfidence !== 'uncorrelated') {
       subjectPortraits.push({
         source: acct.platform,
         url: acct.avatarUrl,
@@ -4329,12 +6432,48 @@ async function investigateTarget(
     return true;
   });
 
+  // Omit bulky raw base64 photo from activeHints in the returned payload
+  const sanitizedActiveHints: SearchTargetHints | undefined = workingHints
+    ? {
+        ...(workingHints.targetName ? {targetName: workingHints.targetName} : {}),
+        ...(workingHints.preferredSite ? {preferredSite: workingHints.preferredSite} : {}),
+        ...(workingHints.locationHint ? {locationHint: workingHints.locationHint} : {}),
+        ...(workingHints.ipAddress ? {ipAddress: workingHints.ipAddress} : {}),
+        ...(workingHints.metaUsernames?.length ? {metaUsernames: workingHints.metaUsernames} : {}),
+        ...(workingHints.autoPilot !== undefined ? {autoPilot: workingHints.autoPilot} : {}),
+      }
+    : undefined;
+  const hasSanitizedHints =
+    Boolean(sanitizedActiveHints) && Object.keys(sanitizedActiveHints ?? {}).length > 0;
+
+  if (entityDisambiguation && usernameChecks) {
+    const finalCorroborated = usernameChecks.filter(
+      (c) => c.status === 'found' && c.matchConfidence === 'corroborated'
+    ).length;
+    const finalUncorrelated = usernameChecks.filter(
+      (c) => c.status === 'found' && c.matchConfidence === 'uncorrelated'
+    ).length;
+    entityDisambiguation = {
+      ...entityDisambiguation,
+      corroboratedCount: finalCorroborated,
+      uncorrelatedCount: finalUncorrelated,
+      summary:
+        entityDisambiguation.activeConstraints.length > 0
+          ? `Strict entity lock active (${entityDisambiguation.activeConstraints.join(' · ')}). Corroborated ${finalCorroborated} target-matched profile(s) and isolated ${finalUncorrelated} uncorrelated third-party account(s) sharing this handle.`
+          : entityDisambiguation.summary,
+    };
+  }
+
   const partial: Omit<InvestigationResult, 'entities' | 'threatAssessment' | 'multiHopGraph'> = {
     target,
     detectedType,
     timestamp: new Date().toISOString(),
     durationMs: Date.now() - started,
     warnings,
+    ...(hasSanitizedHints ? {activeHints: sanitizedActiveHints} : {}),
+    threatIntel,
+    autonomousLog,
+    ...(faceIntel ? {faceIntel} : {}),
     dns: dnsResult,
     rdap,
     subdomains,
@@ -4352,6 +6491,7 @@ async function investigateTarget(
     ...(profileLocations && profileLocations.length > 0 ? {profileLocations} : {}),
     ...(publicRecords && publicRecords.length > 0 ? {publicRecords} : {}),
     ...(subjectPortraits.length > 0 ? {subjectPortraits} : {}),
+    ...(entityDisambiguation ? {entityDisambiguation} : {}),
   };
 
   const threatAssessment = computeThreatAssessment(partial);
@@ -4372,25 +6512,154 @@ async function investigateTarget(
           })()
         : '';
 
-  const [waybackSnapsSettled, bizAssetsSettled] = await Promise.allSettled([
+  let overwatchAnchor = resolveTargetAnchorCoordinates({
+    target,
+    detectedType,
+    faceIntel,
+    profileLocations,
+    macIntel,
+    geoIp,
+    emailIntel,
+  });
+
+  if (!overwatchAnchor && workingHints?.locationHint?.trim()) {
+    try {
+      const hintGeo = await geocodePlaceName(workingHints.locationHint.trim());
+      if (hintGeo) {
+        overwatchAnchor = {
+          lat: hintGeo.latitude,
+          lng: hintGeo.longitude,
+          label: hintGeo.resolvedAddress || workingHints.locationHint.trim(),
+          source: 'Target Location Hint',
+        };
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
+  const [waybackSnapsSettled, bizAssetsSettled, overwatchSettled] = await Promise.allSettled([
     waybackTargetDomain ? fetchWaybackTimelineSnapshots(waybackTargetDomain) : Promise.resolve([]),
-    lookupBusinessAndAssetLinks(target, detectedType, partial),
+    lookupBusinessAndAssetLinks(target, detectedType, partial, workingHints),
+    overwatchAnchor
+      ? runGeoOverwatch({
+          lat: overwatchAnchor.lat,
+          lng: overwatchAnchor.lng,
+          label: overwatchAnchor.label,
+          source: overwatchAnchor.source,
+          radiusKm: 5,
+          aiClient: getGeminiClient(),
+        })
+      : Promise.resolve(undefined),
   ]);
 
   const waybackSnaps = waybackSnapsSettled.status === 'fulfilled' ? waybackSnapsSettled.value : [];
   const businessAssets = bizAssetsSettled.status === 'fulfilled' ? bizAssetsSettled.value : [];
+  const geoOverwatch: GeoOverwatchReport | undefined =
+    overwatchSettled.status === 'fulfilled' ? overwatchSettled.value : undefined;
   const chronos = buildChronosTimeline(partial, waybackSnaps);
-  const oracle = await buildOracleAnalysis(partial, businessAssets, getGeminiClient());
   const executiveProfile = await buildExecutiveSubjectProfile({
     target,
     detectedType,
     partial,
     businessAssets,
     aiClient: getGeminiClient(),
+    hints: workingHints,
   });
+  const oracle = await buildOracleAnalysis(partial, businessAssets, getGeminiClient(), workingHints);
+
+  // Ensure verified official profiles returned by entity synthesis appear in usernameChecks without duplication
+  if (executiveProfile.verifiedOfficialProfiles.length > 0) {
+    const mergedChecks = [...(partial.usernameChecks ?? [])];
+    for (const vp of executiveProfile.verifiedOfficialProfiles) {
+      const exists = mergedChecks.some(
+        (u) => u.platform.toLowerCase() === vp.platform.toLowerCase() && u.status === 'found'
+      );
+      if (!exists) {
+        const idx = mergedChecks.findIndex((u) => u.platform.toLowerCase() === vp.platform.toLowerCase());
+        const entry: PlatformPresence = {
+          platform: vp.platform,
+          category: /github|gitlab|dev|stack/i.test(vp.platform) ? 'Developer' : 'Social',
+          status: 'found',
+          url: vp.url,
+          handle: vp.handle,
+          displayName: executiveProfile.fullName,
+          summary: `Verified official ${vp.platform} profile (${vp.handle})`,
+          provider: 'FindMe Entity Resolution',
+        };
+        if (idx >= 0) {
+          mergedChecks[idx] = entry;
+        } else {
+          mergedChecks.unshift(entry);
+        }
+      }
+    }
+    partial.usernameChecks = mergedChecks;
+  }
+
+  // Build unified entities + attach verified businessAssets cleanly
+  const entities = buildEntities(partial);
+  const seenEntityIds = new Set(entities.map((e) => e.id));
+  for (const ba of businessAssets) {
+    const assetEntityId = `asset:${ba.id}`;
+    if (!seenEntityIds.has(assetEntityId)) {
+      seenEntityIds.add(assetEntityId);
+      entities.push({
+        id: assetEntityId,
+        label: ba.name,
+        type: ba.assetType === 'domain_asset' ? 'domain' : 'financial',
+        relation: ba.roleOrRelation,
+        pivotable: ba.assetType === 'domain_asset',
+        pivotType: ba.assetType === 'domain_asset' ? 'domain' : undefined,
+        metadata: ba.identifier || ba.jurisdiction,
+        evidenceSource: ba.source,
+        evidenceUrl: ba.evidenceUrl,
+        reliabilityTier: ba.reliabilityTier,
+      });
+    }
+  }
+
+  // Append live Threat Intelligence IOCs & CISA KEV nodes into entities & Nexus Graph
+  appendThreatIntelToEntitiesAndGraph({
+    threatIntel,
+    entities,
+    nodes: multiHopGraph.nodes,
+    links: multiHopGraph.links,
+    nexusEdges,
+    target,
+  });
+
+  // Sync resolved authorized IP Geolocation & Social Media Public Locations into the 24/7 Open-Source Map Engine
+  if (geoIp && typeof geoIp.latitude === 'number' && typeof geoIp.longitude === 'number') {
+    geoEngine.ingestIpLocation({
+      entityId: `target-ip-${target}`,
+      ip: geoIp.ip,
+      lat: geoIp.latitude,
+      lng: geoIp.longitude,
+      city: geoIp.city,
+      country: geoIp.country,
+      org: geoIp.org ?? geoIp.isp,
+    });
+  }
+  if (profileLocations && profileLocations.length > 0) {
+    for (const ploc of profileLocations.slice(0, 8)) {
+      if (typeof ploc.latitude === 'number' && typeof ploc.longitude === 'number') {
+        geoEngine.ingestSocialImport({
+          targetHandle: target,
+          platform: ploc.platform || ploc.source,
+          url: ploc.evidenceUrl || '',
+          lat: ploc.latitude,
+          lng: ploc.longitude,
+          locationLabel: ploc.locationText,
+        });
+      }
+    }
+  }
 
   return {
     ...partial,
+    ...(geoOverwatch ? {geoOverwatch} : {}),
+    durationMs: Date.now() - started,
     threatAssessment,
     multiHopGraph,
     nexusEdges,
@@ -4398,7 +6667,7 @@ async function investigateTarget(
     chronos,
     oracle,
     executiveProfile,
-    entities: buildEntities(partial),
+    entities,
   };
 }
 
@@ -4668,16 +6937,31 @@ const SERVER_EXIF_TAGS: Record<number, string> = {
   0x0132: 'Modify Date',
   0x013b: 'Artist / Owner',
   0x9003: 'DateTime Original',
+  0x9004: 'Create Date',
   0xa430: 'Camera Owner Name',
   0xa434: 'Lens Model',
 };
+
+function normalizeExifTimestampString(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  const m = trimmed.match(/^(\d{4}):(\d{2}):(\d{2})(?:\s+(\d{2}:\d{2}:\d{2}))?/);
+  if (m) {
+    const iso = `${m[1]}-${m[2]}-${m[3]}${m[4] ? `T${m[4]}Z` : 'T00:00:00Z'}`;
+    const d = Date.parse(iso);
+    if (!Number.isNaN(d)) return new Date(d).toISOString();
+  }
+  const d = Date.parse(trimmed);
+  return Number.isNaN(d) ? undefined : new Date(d).toISOString();
+}
 
 function parseTiffExifBuffer(
   buffer: Buffer,
   tiffStart: number
 ): {
   exifTags: Array<{tag: string; value: string}>;
-  gps?: {lat: number; lng: number; altitude?: number};
+  gps?: {lat: number; lng: number; altitude?: number; bearingDeg?: number; accuracyMeters?: number};
+  captureTimestamp?: string;
 } {
   const exifTags: Array<{tag: string; value: string}> = [];
   if (tiffStart < 0 || tiffStart + 8 > buffer.length) return {exifTags};
@@ -4725,6 +7009,11 @@ function parseTiffExifBuffer(
     lngDms: number[] | null;
     altitude?: number;
     altRef?: number;
+    bearingDeg?: number;
+    bearingRef?: string;
+    accuracyMeters?: number;
+    gpsDateStamp?: string;
+    gpsTimeStamp?: number[];
   } = {
     latRef: 'N',
     lngRef: 'E',
@@ -4758,10 +7047,29 @@ function parseTiffExifBuffer(
         if (alt.length === 1 && Number.isFinite(alt[0])) {
           gpsRaw.altitude = Math.round(alt[0] * 10) / 10;
         }
+      } else if (tagId === 0x0007 && (fieldType === 5 || fieldType === 10) && count === 3) {
+        gpsRaw.gpsTimeStamp = readRationals(entryOffset, 3);
+      } else if (tagId === 0x0010 && fieldType === 2) {
+        const v = readAscii(entryOffset, count);
+        if (v) gpsRaw.bearingRef = v.toUpperCase();
+      } else if (tagId === 0x0011 && (fieldType === 5 || fieldType === 10) && count === 1) {
+        const dir = readRationals(entryOffset, 1);
+        if (dir.length === 1 && Number.isFinite(dir[0])) {
+          gpsRaw.bearingDeg = Math.round(dir[0] * 10) / 10;
+        }
+      } else if (tagId === 0x001d && fieldType === 2) {
+        const v = readAscii(entryOffset, count);
+        if (v) gpsRaw.gpsDateStamp = v;
+      } else if (tagId === 0x001f && (fieldType === 5 || fieldType === 10) && count === 1) {
+        const err = readRationals(entryOffset, 1);
+        if (err.length === 1 && Number.isFinite(err[0])) {
+          gpsRaw.accuracyMeters = Math.round(err[0] * 10) / 10;
+        }
       }
     }
   };
 
+  let captureTimestamp: string | undefined;
   const visited = new Set<number>();
   const readIfd = (dirStart: number) => {
     if (dirStart < 0 || dirStart + 2 > buffer.length || visited.has(dirStart)) return;
@@ -4779,14 +7087,30 @@ function parseTiffExifBuffer(
         readGpsIfd(tiffStart + u32(entryOffset + 8));
       } else if (SERVER_EXIF_TAGS[tagId] && fieldType === 2) {
         const text = readAscii(entryOffset, count);
-        if (text) exifTags.push({tag: SERVER_EXIF_TAGS[tagId], value: text});
+        if (text) {
+          exifTags.push({tag: SERVER_EXIF_TAGS[tagId], value: text});
+          if (!captureTimestamp && (tagId === 0x9003 || tagId === 0x9004 || tagId === 0x0132)) {
+            captureTimestamp = normalizeExifTimestampString(text);
+          }
+        }
       }
     }
   };
 
   readIfd(tiffStart + u32(tiffStart + 4));
 
-  let gps: {lat: number; lng: number; altitude?: number} | undefined;
+  if (gpsRaw.gpsDateStamp) {
+    const timePart =
+      gpsRaw.gpsTimeStamp && gpsRaw.gpsTimeStamp.length === 3
+        ? ` ${gpsRaw.gpsTimeStamp.map((n) => String(Math.floor(n)).padStart(2, '0')).join(':')}`
+        : '';
+    const gpsDateFull = `${gpsRaw.gpsDateStamp}${timePart}`;
+    exifTags.push({tag: 'GPS Timestamp (UTC)', value: gpsDateFull});
+    const normGpsTs = normalizeExifTimestampString(gpsDateFull);
+    if (normGpsTs) captureTimestamp = normGpsTs;
+  }
+
+  let gps: {lat: number; lng: number; altitude?: number; bearingDeg?: number; accuracyMeters?: number} | undefined;
   if (
     gpsRaw.latDms &&
     gpsRaw.lngDms &&
@@ -4810,7 +7134,13 @@ function parseTiffExifBuffer(
             ? -Math.abs(gpsRaw.altitude)
             : gpsRaw.altitude
           : undefined;
-      gps = {lat, lng, ...(signedAlt !== undefined ? {altitude: signedAlt} : {})};
+      gps = {
+        lat,
+        lng,
+        ...(signedAlt !== undefined ? {altitude: signedAlt} : {}),
+        ...(gpsRaw.bearingDeg !== undefined ? {bearingDeg: gpsRaw.bearingDeg} : {}),
+        ...(gpsRaw.accuracyMeters !== undefined ? {accuracyMeters: gpsRaw.accuracyMeters} : {}),
+      };
       exifTags.push({
         tag: 'GPS Coordinates',
         value: `${lat.toFixed(6)}, ${lng.toFixed(6)}`,
@@ -4821,10 +7151,22 @@ function parseTiffExifBuffer(
           value: `${signedAlt} m`,
         });
       }
+      if (gpsRaw.bearingDeg !== undefined) {
+        exifTags.push({
+          tag: 'GPS Camera Bearing',
+          value: `${gpsRaw.bearingDeg}° ${gpsRaw.bearingRef === 'M' ? 'Magnetic' : 'True'}`,
+        });
+      }
+      if (gpsRaw.accuracyMeters !== undefined) {
+        exifTags.push({
+          tag: 'GPS Horizontal Accuracy',
+          value: `±${gpsRaw.accuracyMeters} m`,
+        });
+      }
     }
   }
 
-  return {exifTags, gps};
+  return {exifTags, gps, captureTimestamp};
 }
 
 function parseXmpGpsString(raw: string, isLat: boolean): number | null {
@@ -4913,21 +7255,27 @@ function extractImageMetadataServer(
   mimeType: string
 ): {
   exifTags: Array<{tag: string; value: string}>;
-  gps?: {lat: number; lng: number; altitude?: number};
+  gps?: {lat: number; lng: number; altitude?: number; bearingDeg?: number; accuracyMeters?: number};
+  captureTimestamp?: string;
 } {
   let exifTags: Array<{tag: string; value: string}> = [];
-  let gps: {lat: number; lng: number; altitude?: number} | undefined;
+  let gps: {lat: number; lng: number; altitude?: number; bearingDeg?: number; accuracyMeters?: number} | undefined;
+  let captureTimestamp: string | undefined;
   let xmpPacket = '';
 
   const mergeExif = (parsed: {
     exifTags: Array<{tag: string; value: string}>;
-    gps?: {lat: number; lng: number; altitude?: number};
+    gps?: {lat: number; lng: number; altitude?: number; bearingDeg?: number; accuracyMeters?: number};
+    captureTimestamp?: string;
   }) => {
     if (parsed.exifTags.length > 0 && exifTags.length === 0) {
       exifTags = parsed.exifTags;
     }
     if (parsed.gps && !gps) {
       gps = parsed.gps;
+    }
+    if (parsed.captureTimestamp && !captureTimestamp) {
+      captureTimestamp = parsed.captureTimestamp;
     }
   };
 
@@ -5027,8 +7375,20 @@ function extractImageMetadataServer(
       });
     }
   }
+  if (!captureTimestamp && xmpPacket) {
+    const xmpDate =
+      xmpPacket.match(/(?:exif:GPSDateTime|xmp:CreateDate|photoshop:DateCreated)\s*=\s*["']([^"']+)["']/i)?.[1] ??
+      xmpPacket.match(/<(?:exif:GPSDateTime|xmp:CreateDate|photoshop:DateCreated)>\s*([^<]+?)\s*<\/(?:exif:GPSDateTime|xmp:CreateDate|photoshop:DateCreated)>/i)?.[1];
+    if (xmpDate) {
+      const norm = normalizeExifTimestampString(xmpDate);
+      if (norm) {
+        captureTimestamp = norm;
+        exifTags.push({tag: 'Capture Timestamp (XMP)', value: xmpDate.trim()});
+      }
+    }
+  }
 
-  return {exifTags, gps};
+  return {exifTags, gps, captureTimestamp};
 }
 
 function computePerceptualHash(buffer: Buffer): string {
@@ -5108,9 +7468,10 @@ async function analyzeUploadedFile(params: {
 
   const imageMeta = mimeType.startsWith('image/')
     ? extractImageMetadataServer(buffer, mimeType)
-    : {exifTags: []};
+    : {exifTags: [], captureTimestamp: undefined};
   const deviceClues: string[] = [];
   const locationClues: FileLocationClue[] = [];
+  const landmarkClues: ImageLandmarkClue[] = [];
   const seenCoordKeys = new Set<string>();
 
   if (!isVisionSupported) {
@@ -5149,7 +7510,7 @@ async function analyzeUploadedFile(params: {
       return;
     }
     if (!locationClues.some((c) => c.label.toLowerCase() === clue.label.toLowerCase())) {
-      locationClues.push({label: clue.label, source: clue.source});
+      locationClues.push(clue);
     }
   };
 
@@ -5158,19 +7519,28 @@ async function analyzeUploadedFile(params: {
       tag.tag.includes('Device') ||
       tag.tag.includes('OS') ||
       tag.tag.includes('Lens') ||
-      tag.tag.includes('Owner')
+      tag.tag.includes('Owner') ||
+      tag.tag.includes('Bearing') ||
+      tag.tag.includes('Accuracy')
     ) {
       deviceClues.push(`${tag.tag}: ${tag.value}`);
     }
   }
   if (imageMeta.gps) {
+    const gpsExtras = [
+      imageMeta.gps.altitude !== undefined ? `${imageMeta.gps.altitude}m alt` : '',
+      imageMeta.gps.bearingDeg !== undefined ? `${imageMeta.gps.bearingDeg}° bearing` : '',
+      imageMeta.gps.accuracyMeters !== undefined ? `±${imageMeta.gps.accuracyMeters}m` : '',
+    ].filter(Boolean);
     pushLocationClue({
       label: `Extracted EXIF GPS: ${imageMeta.gps.lat.toFixed(6)}, ${imageMeta.gps.lng.toFixed(6)}${
-        imageMeta.gps.altitude !== undefined ? ` (${imageMeta.gps.altitude}m alt)` : ''
+        gpsExtras.length > 0 ? ` (${gpsExtras.join(' · ')})` : ''
       }`,
-      source: `Image EXIF Metadata (${fileName})`,
+      source: `Image EXIF Geotag (${fileName})`,
       lat: imageMeta.gps.lat,
       lng: imageMeta.gps.lng,
+      signalType: 'exif_geotag',
+      publishedAt: imageMeta.captureTimestamp,
     });
   }
 
@@ -5181,6 +7551,7 @@ async function analyzeUploadedFile(params: {
         source: `File Text (${fileName})`,
         lat: coord.lat,
         lng: coord.lng,
+        signalType: 'written_coords',
       });
     }
   }
@@ -5200,7 +7571,7 @@ async function analyzeUploadedFile(params: {
 
   if (ai && (isVisionSupported || (isText && textSnippet.trim().length > 0))) {
     const prompt =
-      'You are an OSINT analyst assistant for FindMe following strict passive open-source intelligence rules. Inspect this uploaded file (screenshot, photo, PDF, chat export, email header, log, or document) and extract ONLY items genuinely visible or written inside it (never invent clues): (1) public research targets: usernames/gaming tags/handles, full person or brand names (type "username"), websites/domains ("domain"), full URLs ("url"), email addresses ("email"), public IP addresses ("ip"), or file hashes ("hash"). Strip leading "@" from usernames unless part of an email. (2) deviceClues: visible OS/device/browser/camera model strings shown in UI chrome or headers. (3) locationClues: strictly visible geographic clues (such as written GPS coordinates with decimal lat/lng, street/business sign text, landmark name, timezone/city). Whenever explicit latitude and longitude coordinates are visible or written in the image or text, include numeric lat and lng fields; otherwise omit lat/lng and never guess coordinates. (4) faces: inspect if any human face or person is visible in the file. If found, list detected faces with characteristics (label, confidence "high"|"medium"|"low", estimatedAge, genderExpression, hairColor, facialHair, glasses, features). Provide a concise 1-sentence summary.';
+      'You are an OSINT analyst assistant for FindMe following strict passive open-source intelligence rules. Inspect this uploaded file (screenshot, photo, PDF, chat export, email header, log, or document) and extract ONLY items genuinely visible or written inside it (never invent clues): (1) public research targets: usernames/gaming tags/handles, full person or brand names (type "username"), websites/domains ("domain"), full URLs ("url"), email addresses ("email"), public IP addresses ("ip"), or file hashes ("hash"). Strip leading "@" from usernames unless part of an email. (2) deviceClues: visible OS/device/browser/camera model strings shown in UI chrome or headers. (3) locationClues: strictly visible written coordinates (decimal lat/lng), street/business sign text, city names, or timezone indicators. Whenever explicit latitude and longitude coordinates are visible or written in the image or text, include numeric lat and lng fields; otherwise omit lat/lng and never guess coordinates. (4) landmarkClues (Image Intelligence): carefully inspect the background and scene for recognizable publicly visible landmarks, monuments, skylines, bridges, transit stations, commercial signage, license-plate regional styles, architectural styles, road markings, or geographical climate/terrain clues. Return each genuine visual clue with landmark, regionOrCountry, clueType ("landmark"|"signage"|"architecture"|"environment"), confidence ("high"|"medium"|"low"), and concise visual evidence. Never fabricate landmarks if none are recognizable. (5) faces: inspect if any human face or person is visible in the file. If found, list detected faces with characteristics (label, confidence "high"|"medium"|"low", estimatedAge, genderExpression, hairColor, facialHair, glasses, features). Provide a concise 1-sentence summary.';
 
     const parts = isVisionSupported
       ? [
@@ -5224,6 +7595,14 @@ async function analyzeUploadedFile(params: {
       lng?: number;
     }
 
+    interface GeminiLandmarkClue {
+      landmark?: string;
+      regionOrCountry?: string;
+      clueType?: string;
+      confidence?: string;
+      evidence?: string;
+    }
+
     interface GeminiFace {
       label?: string;
       confidence?: string;
@@ -5245,6 +7624,7 @@ async function analyzeUploadedFile(params: {
       }>;
       deviceClues?: string[];
       locationClues?: Array<string | GeminiLocationClue>;
+      landmarkClues?: GeminiLandmarkClue[];
       faces?: GeminiFace[];
     }
 
@@ -5288,7 +7668,7 @@ async function analyzeUploadedFile(params: {
             properties: {
               label: {
                 type: Type.STRING,
-                description: 'Visible coordinate string, street sign, landmark, city name, or timezone.',
+                description: 'Visible coordinate string, street sign, city name, or timezone.',
               },
               lat: {
                 type: Type.NUMBER,
@@ -5300,7 +7680,36 @@ async function analyzeUploadedFile(params: {
               },
             },
           },
-          description: 'Visible GPS coordinates, street signs, landmarks, city names, or timezone indicators strictly visible in the file.',
+          description: 'Visible GPS coordinates, street signs, city names, or timezone indicators strictly visible in the file.',
+        },
+        landmarkClues: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              landmark: {
+                type: Type.STRING,
+                description: 'Recognized landmark, skyline, monument, street sign, transit station, or geographic region clue.',
+              },
+              regionOrCountry: {
+                type: Type.STRING,
+                description: 'City, state, or country indicated by the landmark or geographic clue.',
+              },
+              clueType: {
+                type: Type.STRING,
+                description: 'One of: landmark, signage, architecture, environment',
+              },
+              confidence: {
+                type: Type.STRING,
+                description: 'One of: high, medium, low',
+              },
+              evidence: {
+                type: Type.STRING,
+                description: 'Specific visual details in the image supporting this geographic or landmark identification.',
+              },
+            },
+          },
+          description: 'Publicly visible landmarks and geographical clues identified in the image background or signage.',
         },
         faces: {
           type: Type.ARRAY,
@@ -5405,11 +7814,13 @@ async function analyzeUploadedFile(params: {
                   source: `Visual / Text Clue (${fileName})`,
                   lat: parsedCoords[0].lat,
                   lng: parsedCoords[0].lng,
+                  signalType: 'written_coords',
                 });
               } else {
                 pushLocationClue({
                   label: loc.trim(),
                   source: `Visual / Text Clue (${fileName})`,
+                  signalType: 'visual_clue',
                 });
               }
             } else if (loc && typeof loc === 'object' && typeof loc.label === 'string' && loc.label.trim()) {
@@ -5421,16 +7832,35 @@ async function analyzeUploadedFile(params: {
                   source: `Visual / Text Clue (${fileName})`,
                   lat,
                   lng,
+                  signalType: 'written_coords',
                 });
               } else {
                 const parsedCoords = extractCoordinatesFromText(loc.label);
                 pushLocationClue({
                   label: loc.label.trim(),
                   source: `Visual / Text Clue (${fileName})`,
-                  ...(parsedCoords[0] ? {lat: parsedCoords[0].lat, lng: parsedCoords[0].lng} : {}),
+                  ...(parsedCoords[0]
+                    ? {lat: parsedCoords[0].lat, lng: parsedCoords[0].lng, signalType: 'written_coords' as const}
+                    : {signalType: 'visual_clue' as const}),
                 });
               }
             }
+          }
+          for (const lm of parsed.landmarkClues ?? []) {
+            if (!lm?.landmark || typeof lm.landmark !== 'string' || !lm.landmark.trim()) continue;
+            const cType: ImageLandmarkClue['clueType'] =
+              lm.clueType === 'signage' || lm.clueType === 'architecture' || lm.clueType === 'environment'
+                ? lm.clueType
+                : 'landmark';
+            const conf: ImageLandmarkClue['confidence'] =
+              lm.confidence === 'high' || lm.confidence === 'low' ? lm.confidence : 'medium';
+            landmarkClues.push({
+              landmark: lm.landmark.trim(),
+              regionOrCountry: typeof lm.regionOrCountry === 'string' && lm.regionOrCountry.trim() ? lm.regionOrCountry.trim() : undefined,
+              clueType: cType,
+              confidence: conf,
+              evidence: typeof lm.evidence === 'string' && lm.evidence.trim() ? lm.evidence.trim() : 'Visible scene / geographic feature',
+            });
           }
           for (const f of parsed.faces ?? []) {
             parsedFaces.push({
@@ -5454,9 +7884,40 @@ async function analyzeUploadedFile(params: {
       }
     }
 
+    // Geocode high/medium visual landmark & geographical clues so recognized places map directly inside FindMe
+    if (landmarkClues.length > 0) {
+      await Promise.allSettled(
+        landmarkClues.slice(0, 4).map(async (lm) => {
+          if (lm.confidence === 'low' && !lm.regionOrCountry) return;
+          const query = [lm.landmark, lm.regionOrCountry].filter(Boolean).join(', ');
+          const geo = await geocodePlaceName(query);
+          if (geo) {
+            lm.lat = geo.latitude;
+            lm.lng = geo.longitude;
+            lm.resolvedAddress = geo.resolvedAddress;
+            pushLocationClue({
+              label: query,
+              source: `Image Landmark Intelligence (${fileName})`,
+              lat: geo.latitude,
+              lng: geo.longitude,
+              signalType: 'landmark',
+              publishedAt: imageMeta.captureTimestamp,
+            });
+          } else {
+            pushLocationClue({
+              label: query,
+              source: `Image Geographic Clue (${fileName})`,
+              signalType: 'landmark',
+              publishedAt: imageMeta.captureTimestamp,
+            });
+          }
+        })
+      );
+    }
+
     if (!summary) {
-      if (imageMeta.exifTags.length > 0 || deterministicTargets.length > 0 || locationClues.length > 0) {
-        summary = `Extracted ${imageMeta.exifTags.length} EXIF tag(s) and ${deterministicTargets.length} clue(s) from ${fileName}.${geminiQuotaExceeded ? ' (Gemini free tier daily limit reached — offline forensics active).' : ''}`;
+      if (imageMeta.exifTags.length > 0 || deterministicTargets.length > 0 || locationClues.length > 0 || landmarkClues.length > 0) {
+        summary = `Extracted ${imageMeta.exifTags.length} EXIF tag(s), ${landmarkClues.length} landmark/geo clue(s), and ${deterministicTargets.length} clue(s) from ${fileName}.${geminiQuotaExceeded ? ' (Gemini free tier daily limit reached — offline forensics active).' : ''}`;
       } else {
         summary = `Analyzed file using local cryptographic SHA-256 fingerprinting.${geminiQuotaExceeded ? ' (Gemini free tier daily limit reached — offline forensics active).' : ''}`;
       }
@@ -5543,6 +8004,12 @@ async function analyzeUploadedFile(params: {
     (a, b) => confidenceRank[a.confidence] - confidenceRank[b.confidence]
   );
 
+  const geotagStatus: FileAnalysisResult['geotagStatus'] = imageMeta.gps
+    ? 'gps_verified'
+    : locationClues.some((c) => typeof c.lat === 'number' && typeof c.lng === 'number')
+      ? 'coordinates_found'
+      : 'no_geotag';
+
   return {
     fileName,
     mimeType,
@@ -5550,6 +8017,9 @@ async function analyzeUploadedFile(params: {
     sha256,
     summary,
     targets: finalTargets,
+    geotagStatus,
+    ...(imageMeta.captureTimestamp ? {captureTimestamp: imageMeta.captureTimestamp} : {}),
+    ...(landmarkClues.length > 0 ? {landmarkClues: landmarkClues.slice(0, 6)} : {}),
     ...(imageMeta.exifTags.length > 0 ? {exifTags: imageMeta.exifTags} : {}),
     ...(deviceClues.length > 0 ? {deviceClues: Array.from(new Set(deviceClues)).slice(0, 8)} : {}),
     ...(locationClues.length > 0 ? {locationClues: locationClues.slice(0, 8)} : {}),
@@ -5559,6 +8029,7 @@ async function analyzeUploadedFile(params: {
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
 
   app.post(
     '/api/osint/analyze-file',
@@ -5638,6 +8109,132 @@ async function startServer() {
         res.json({sealed});
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Failed to decode encrypted payload.';
+        res.status(400).json({error: message});
+      }
+    }
+  );
+
+  // Larger JSON body limit (15 MB) so integrated Face / Photo uploads in Advanced Filters succeed cleanly
+  app.post(
+    '/api/osint/investigate',
+    express.json({limit: '15mb'}),
+    async (req: Request, res: Response) => {
+      const session = requireBurnerAuth(req, res);
+      if (!session) return;
+
+      try {
+        const rawTarget = typeof req.body?.target === 'string' ? req.body.target.trim() : '';
+        const rawType = typeof req.body?.type === 'string' ? req.body.type : undefined;
+        const rawCorrelatedIps = Array.isArray(req.body?.correlatedIps)
+          ? req.body.correlatedIps
+              .filter(
+                (ip: unknown): ip is string =>
+                  typeof ip === 'string' && net.isIP(ip.trim()) !== 0 && !isPrivateOrReservedIp(ip.trim())
+              )
+              .slice(0, 5)
+          : [];
+
+        const rawHints = req.body?.hints;
+        let sanitizedHints: SearchTargetHints | undefined;
+        if (rawHints && typeof rawHints === 'object') {
+          const nextHints: SearchTargetHints = {};
+          if (typeof rawHints.targetName === 'string' && rawHints.targetName.trim()) {
+            nextHints.targetName = rawHints.targetName.trim().slice(0, 120);
+          }
+          if (typeof rawHints.preferredSite === 'string' && rawHints.preferredSite.trim()) {
+            nextHints.preferredSite = rawHints.preferredSite
+              .trim()
+              .replace(/^https?:\/\//i, '')
+              .split('/')[0]
+              .slice(0, 120);
+          }
+          if (typeof rawHints.locationHint === 'string' && rawHints.locationHint.trim()) {
+            nextHints.locationHint = rawHints.locationHint.trim().slice(0, 120);
+          }
+          if (typeof rawHints.ipAddress === 'string' && rawHints.ipAddress.trim()) {
+            const candidateIp = rawHints.ipAddress.trim();
+            if (net.isIP(candidateIp) === 0 || isPrivateOrReservedIp(candidateIp)) {
+              res.status(400).json({
+                error: 'Known IP Address filter must be a valid public IPv4 or IPv6 address.',
+              });
+              return;
+            }
+            nextHints.ipAddress = candidateIp;
+          }
+          if (Array.isArray(rawHints.metaUsernames)) {
+            const cleanedMeta = rawHints.metaUsernames
+              .filter((u: unknown): u is string => typeof u === 'string' && u.trim().length > 0)
+              .map((u: string) => u.trim().slice(0, 100))
+              .slice(0, 15);
+            if (cleanedMeta.length > 0) {
+              nextHints.metaUsernames = cleanedMeta;
+            }
+          } else if (typeof rawHints.metaUsernames === 'string' && rawHints.metaUsernames.trim()) {
+            nextHints.metaUsernames = rawHints.metaUsernames
+              .split(/[\n,;]+/)
+              .map((s: string) => s.trim().slice(0, 100))
+              .filter(Boolean)
+              .slice(0, 15);
+          }
+          if (
+            rawHints.facePhoto &&
+            typeof rawHints.facePhoto === 'object' &&
+            typeof rawHints.facePhoto.dataBase64 === 'string' &&
+            rawHints.facePhoto.dataBase64.length > 0
+          ) {
+            nextHints.facePhoto = {
+              fileName:
+                typeof rawHints.facePhoto.fileName === 'string'
+                  ? path.basename(rawHints.facePhoto.fileName).slice(0, 140)
+                  : 'face-query.jpg',
+              mimeType:
+                typeof rawHints.facePhoto.mimeType === 'string'
+                  ? rawHints.facePhoto.mimeType.slice(0, 64)
+                  : 'image/jpeg',
+              dataBase64: rawHints.facePhoto.dataBase64,
+            };
+          }
+          if (typeof rawHints.autoPilot === 'boolean') {
+            nextHints.autoPilot = rawHints.autoPilot;
+          }
+          if (Object.keys(nextHints).length > 0) {
+            sanitizedHints = nextHints;
+          }
+        }
+
+        const hasPhotoOrHints = Boolean(
+          sanitizedHints?.facePhoto?.dataBase64 ||
+            sanitizedHints?.targetName ||
+            sanitizedHints?.ipAddress
+        );
+        if ((!rawTarget && !hasPhotoOrHints) || rawTarget.length > 512) {
+          res.status(400).json({
+            error: 'Provide a target identifier, public IP, name, or face photo (max 512 chars).',
+          });
+          return;
+        }
+
+        const validTypes: TargetType[] = [
+          'domain',
+          'ip',
+          'email',
+          'username',
+          'hash',
+          'url',
+          'phone',
+          'mpesa',
+          'mac',
+        ];
+        const explicitType =
+          rawType && validTypes.includes(rawType as TargetType)
+            ? (rawType as TargetType)
+            : undefined;
+
+        const result = await investigateTarget(rawTarget, explicitType, rawCorrelatedIps, sanitizedHints);
+        const sealed = sealPayloadAes256(result, session.transportKey);
+        res.json({sealed});
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Investigation failed.';
         res.status(400).json({error: message});
       }
     }
@@ -5842,16 +8439,28 @@ async function startServer() {
     if (!session) return;
 
     try {
-      const forwarded = typeof req.headers['x-forwarded-for'] === 'string'
-        ? req.headers['x-forwarded-for'].split(',')[0].trim()
-        : '';
+      const headerCandidates: string[] = [];
+      for (const hdr of ['cf-connecting-ip', 'true-client-ip', 'x-client-ip', 'x-real-ip']) {
+        const val = req.headers[hdr];
+        if (typeof val === 'string' && val.trim()) {
+          headerCandidates.push(val.trim());
+        }
+      }
+      if (typeof req.headers['x-forwarded-for'] === 'string') {
+        for (const entry of req.headers['x-forwarded-for'].split(',')) {
+          const cleaned = entry.replace(/^::ffff:/, '').trim();
+          if (cleaned) headerCandidates.push(cleaned);
+        }
+      }
       const sockAddr = (req.socket.remoteAddress ?? '').replace(/^::ffff:/, '').trim();
-      const rawCandidate = forwarded || sockAddr;
+      const firstPublicClientIp = headerCandidates.find(
+        (candidate) => net.isIP(candidate) !== 0 && !isPrivateOrReservedIp(candidate)
+      );
 
-      let ip = rawCandidate;
+      let ip = firstPublicClientIp || (net.isIP(sockAddr) !== 0 && !isPrivateOrReservedIp(sockAddr) ? sockAddr : '');
       let observationSource: MyIpTelemetry['observationSource'] = 'Client Request Header';
 
-      if (!ip || net.isIP(ip) === 0 || isPrivateOrReservedIp(ip)) {
+      if (!ip) {
         const ipify = await fetchJsonWithTimeout<{ip?: string}>('https://api.ipify.org?format=json');
         if (ipify?.ip && net.isIP(ipify.ip) !== 0 && !isPrivateOrReservedIp(ipify.ip)) {
           ip = ipify.ip;
@@ -5934,34 +8543,86 @@ async function startServer() {
     }
   });
 
-  app.post('/api/osint/investigate', async (req: Request, res: Response) => {
+  app.get('/api/osint/threat-intel', async (req: Request, res: Response) => {
     const session = requireBurnerAuth(req, res);
     if (!session) return;
 
     try {
-      const rawTarget = typeof req.body?.target === 'string' ? req.body.target.trim() : '';
-      const rawType = typeof req.body?.type === 'string' ? req.body.type : undefined;
-      const rawCorrelatedIps = Array.isArray(req.body?.correlatedIps)
-        ? req.body.correlatedIps
-            .filter((ip: unknown): ip is string => typeof ip === 'string' && net.isIP(ip.trim()) !== 0 && !isPrivateOrReservedIp(ip.trim()))
-            .slice(0, 5)
+      const query = typeof req.query?.query === 'string' ? req.query.query.trim().slice(0, 120) : '';
+      const feed = typeof req.query?.feed === 'string' ? req.query.feed.trim().slice(0, 60) : 'all';
+      const limitRaw = typeof req.query?.limit === 'string' ? Number(req.query.limit) : 60;
+      const limit = Number.isFinite(limitRaw) ? limitRaw : 60;
+
+      const catalog = await getLiveThreatFeedCatalog({query, feed, limit});
+      const sealed = sealPayloadAes256(catalog, session.transportKey);
+      res.json({sealed});
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to load live threat feeds.';
+      res.status(400).json({error: message});
+    }
+  });
+
+  app.post('/api/osint/threat-intel', async (req: Request, res: Response) => {
+    const session = requireBurnerAuth(req, res);
+    if (!session) return;
+
+    try {
+      const ips: string[] = Array.isArray(req.body?.ips)
+        ? req.body.ips.filter((x: unknown): x is string => typeof x === 'string')
         : [];
-      if (!rawTarget || rawTarget.length > 512) {
-        res.status(400).json({error: 'Provide a valid non-empty target (max 512 characters).'});
+      const domains: string[] = Array.isArray(req.body?.domains)
+        ? req.body.domains.filter((x: unknown): x is string => typeof x === 'string')
+        : [];
+      const urls: string[] = Array.isArray(req.body?.urls)
+        ? req.body.urls.filter((x: unknown): x is string => typeof x === 'string')
+        : [];
+      const hashes: string[] = Array.isArray(req.body?.hashes)
+        ? req.body.hashes.filter((x: unknown): x is string => typeof x === 'string')
+        : [];
+      const cves: string[] = Array.isArray(req.body?.cves)
+        ? req.body.cves.filter((x: unknown): x is string => typeof x === 'string')
+        : [];
+
+      const rawIndicators: string[] = Array.isArray(req.body?.indicators)
+        ? req.body.indicators.filter((x: unknown): x is string => typeof x === 'string')
+        : typeof req.body?.text === 'string'
+          ? req.body.text.split(/[\s,;]+/).filter(Boolean)
+          : [];
+
+      for (const raw of rawIndicators.slice(0, 40)) {
+        const v = raw.trim();
+        if (!v) continue;
+        if (net.isIP(v) !== 0 && !isPrivateOrReservedIp(v)) {
+          ips.push(v);
+        } else if (/^CVE-\d{4}-\d{4,}$/i.test(v)) {
+          cves.push(v.toUpperCase());
+        } else if (/^https?:\/\//i.test(v)) {
+          urls.push(v);
+          try {
+            const host = new URL(v).hostname;
+            if (host && !isBlockedHostname(host)) domains.push(host);
+          } catch {
+            // ignore
+          }
+        } else if (/^[a-fA-F0-9]{32}$|^[a-fA-F0-9]{40}$|^[a-fA-F0-9]{64}$/.test(v)) {
+          hashes.push(v.toLowerCase());
+        } else if (DOMAIN_REGEX.test(v) && !isBlockedHostname(v)) {
+          domains.push(v.toLowerCase());
+        }
+      }
+
+      if (ips.length + domains.length + urls.length + hashes.length + cves.length === 0) {
+        res.status(400).json({
+          error: 'Provide at least one public IP, domain, URL, MD5/SHA-256 hash, or CVE to correlate.',
+        });
         return;
       }
 
-      const validTypes: TargetType[] = ['domain', 'ip', 'email', 'username', 'hash', 'url', 'phone', 'mpesa', 'mac'];
-      const explicitType =
-        rawType && validTypes.includes(rawType as TargetType)
-          ? (rawType as TargetType)
-          : undefined;
-
-      const result = await investigateTarget(rawTarget, explicitType, rawCorrelatedIps);
-      const sealed = sealPayloadAes256(result, session.transportKey);
+      const report = await correlateIocsWithThreatFeeds({ips, domains, urls, hashes, cves});
+      const sealed = sealPayloadAes256(report, session.transportKey);
       res.json({sealed});
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Investigation failed.';
+      const message = err instanceof Error ? err.message : 'Threat feed correlation failed.';
       res.status(400).json({error: message});
     }
   });
@@ -6003,13 +8664,527 @@ async function startServer() {
     }
   });
 
-  if (process.env.NODE_ENV !== 'production') {
-    const {createServer: createViteServer} = await import('vite');
-    const vite = await createViteServer({
-      server: {middlewareMode: true},
-      appType: 'spa',
+  app.post('/api/osint/geo-overwatch', async (req: Request, res: Response) => {
+    const session = requireBurnerAuth(req, res);
+    if (!session) return;
+
+    try {
+      const rawLat = req.body?.lat;
+      const rawLng = req.body?.lng;
+      const rawQuery = typeof req.body?.query === 'string' ? req.body.query.trim().slice(0, 140) : '';
+      const label = typeof req.body?.label === 'string' ? req.body.label.trim().slice(0, 160) : '';
+      const source = typeof req.body?.source === 'string' ? req.body.source.trim().slice(0, 120) : '';
+      const rawRadius = typeof req.body?.radiusKm === 'number' ? req.body.radiusKm : 5;
+      const radiusKm = Number.isFinite(rawRadius) ? Math.min(25, Math.max(0.5, rawRadius)) : 5;
+
+      let lat = typeof rawLat === 'number' ? rawLat : Number.NaN;
+      let lng = typeof rawLng === 'number' ? rawLng : Number.NaN;
+      let resolvedLabel = label;
+      let resolvedSource = source;
+
+      if ((!Number.isFinite(lat) || !Number.isFinite(lng)) && rawQuery) {
+        const geo = await geocodePlaceName(rawQuery);
+        if (!geo) {
+          res.status(404).json({error: `Could not resolve coordinates for "${rawQuery}".`});
+          return;
+        }
+        lat = geo.latitude;
+        lng = geo.longitude;
+        resolvedLabel = resolvedLabel || geo.resolvedAddress || rawQuery;
+        resolvedSource = resolvedSource || `Location Query (${rawQuery})`;
+      }
+
+      if (
+        !Number.isFinite(lat) ||
+        !Number.isFinite(lng) ||
+        Math.abs(lat) > 90 ||
+        Math.abs(lng) > 180
+      ) {
+        res.status(400).json({
+          error: 'Provide valid latitude/longitude coordinates or a city/address to monitor.',
+        });
+        return;
+      }
+
+      const report = await runGeoOverwatch({
+        lat,
+        lng,
+        label: resolvedLabel,
+        source: resolvedSource,
+        radiusKm,
+        aiClient: getGeminiClient(),
+      });
+      const sealed = sealPayloadAes256(report, session.transportKey);
+      res.json({sealed});
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Camera and satellite monitor scan failed.';
+      res.status(400).json({error: message});
+    }
+  });
+
+  // =============================================================
+  // FINDME CENTRAL GEOSPATIAL ENGINE API (DIRECTIVE 13)
+  // =============================================================
+
+  // POST /api/geo/events - Ingest, validate and store location events
+  app.post('/api/geo/events', async (req: Request, res: Response) => {
+    try {
+      const session = verifyBearerToken(req.headers.authorization);
+      const body = req.body || {};
+      const ownerId = session?.handleNormalized || (typeof body.owner_id === 'string' ? body.owner_id : 'anonymous');
+      
+      // Auto-register device if needed
+      if (body.device_id && body.source === 'device_gps') {
+        geoEngine.registerDevice(body.device_id, ownerId, typeof body.device_name === 'string' ? body.device_name : 'Browser GPS');
+        if (body.consent_status === 'authorized' || body.consentGranted) {
+          geoEngine.startSharing(body.device_id, ownerId, 120);
+        }
+      }
+
+      const result = geoEngine.ingestEvent({
+        event_id: typeof body.event_id === 'string' ? body.event_id : undefined,
+        entity_id: typeof body.entity_id === 'string' ? body.entity_id : `entity-${ownerId}`,
+        device_id: typeof body.device_id === 'string' ? body.device_id : `dev-${ownerId}`,
+        source: body.source || 'user_share',
+        source_provider: typeof body.source_provider === 'string' ? body.source_provider : 'FindMe Ingestion Gateway',
+        latitude: Number(body.latitude ?? body.lat),
+        longitude: Number(body.longitude ?? body.lng),
+        accuracy_meters: typeof body.accuracy_meters === 'number' ? body.accuracy_meters : typeof body.accuracyMeters === 'number' ? body.accuracyMeters : undefined,
+        altitude_meters: typeof body.altitude_meters === 'number' ? body.altitude_meters : undefined,
+        heading_deg: typeof body.heading_deg === 'number' ? body.heading_deg : undefined,
+        speed_mps: typeof body.speed_mps === 'number' ? body.speed_mps : undefined,
+        source_timestamp: typeof body.source_timestamp === 'string' ? body.source_timestamp : new Date().toISOString(),
+        verification_status: body.verification_status,
+        consent_status: body.consent_status || (body.consentGranted ? 'authorized' : undefined),
+        metadata: typeof body.metadata === 'object' && body.metadata ? body.metadata : {},
+      });
+
+      if (!result.success) {
+        res.status(400).json({error: result.error});
+        return;
+      }
+
+      if (session) {
+        const sealed = sealPayloadAes256(result.event, session.transportKey);
+        res.status(201).json({ok: true, event: result.event, sealed});
+      } else {
+        res.status(201).json({ok: true, event: result.event});
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Event ingestion failed.';
+      res.status(400).json({error: message});
+    }
+  });
+
+  // GET /api/geo/entities - List all tracked entities and latest locations
+  app.get('/api/geo/entities', (_req: Request, res: Response) => {
+    const entities = geoEngine.getEntities();
+    res.json({entities});
+  });
+
+  // GET /api/geo/entities/:id/location - Return latest location for entity
+  app.get('/api/geo/entities/:id/location', (req: Request, res: Response) => {
+    const location = geoEngine.getEntityLocation(req.params.id);
+    if (!location) {
+      res.status(404).json({error: `No location found for entity ${req.params.id}`});
+      return;
+    }
+    res.json({entity_id: req.params.id, location});
+  });
+
+  // GET /api/geo/entities/:id/history - Return historical location timeline
+  app.get('/api/geo/entities/:id/history', (req: Request, res: Response) => {
+    const limit = Number(req.query.limit) || 50;
+    const history = geoEngine.getEntityHistory(req.params.id, limit);
+    res.json({entity_id: req.params.id, count: history.length, history});
+  });
+
+  // POST /api/geo/devices/register - Register device for tracking
+  app.post('/api/geo/devices/register', (req: Request, res: Response) => {
+    const session = verifyBearerToken(req.headers.authorization);
+    const deviceId = typeof req.body?.device_id === 'string' ? req.body.device_id.trim() : '';
+    const ownerId = session?.handleNormalized || (typeof req.body?.owner_id === 'string' ? req.body.owner_id.trim() : 'anonymous');
+    const deviceName = typeof req.body?.device_name === 'string' ? req.body.device_name.trim() : `Device-${deviceId.slice(0, 6)}`;
+
+    if (!deviceId) {
+      res.status(400).json({error: 'device_id is required'});
+      return;
+    }
+    const device = geoEngine.registerDevice(deviceId, ownerId, deviceName);
+    res.json({ok: true, device});
+  });
+
+  // POST /api/geo/sharing/start - Authorize location sharing session
+  app.post('/api/geo/sharing/start', (req: Request, res: Response) => {
+    const session = verifyBearerToken(req.headers.authorization);
+    const deviceId = typeof req.body?.device_id === 'string' ? req.body.device_id.trim() : '';
+    const ownerId = session?.handleNormalized || (typeof req.body?.owner_id === 'string' ? req.body.owner_id.trim() : 'anonymous');
+    const duration = typeof req.body?.duration_minutes === 'number' ? req.body.duration_minutes : 60;
+
+    if (!deviceId) {
+      res.status(400).json({error: 'device_id is required'});
+      return;
+    }
+    const outcome = geoEngine.startSharing(deviceId, ownerId, duration);
+    if (!outcome.success) {
+      res.status(400).json({error: outcome.error});
+      return;
+    }
+    res.json({ok: true, device_id: deviceId, expires_at: outcome.expiresAt});
+  });
+
+  // POST /api/geo/sharing/stop - Revoke location sharing session
+  app.post('/api/geo/sharing/stop', (req: Request, res: Response) => {
+    const session = verifyBearerToken(req.headers.authorization);
+    const deviceId = typeof req.body?.device_id === 'string' ? req.body.device_id.trim() : '';
+    const ownerId = session?.handleNormalized || (typeof req.body?.owner_id === 'string' ? req.body.owner_id.trim() : 'anonymous');
+
+    if (!deviceId) {
+      res.status(400).json({error: 'device_id is required'});
+      return;
+    }
+    const outcome = geoEngine.stopSharing(deviceId, ownerId);
+    if (!outcome.success) {
+      res.status(400).json({error: outcome.error});
+      return;
+    }
+    res.json({ok: true, revoked_device_id: deviceId});
+  });
+
+  // GET /api/geo/sources - Provider connection health
+  app.get('/api/geo/sources', (_req: Request, res: Response) => {
+    res.json({sources: geoEngine.getSourceStatuses()});
+  });
+
+  // GET /api/geo/health - GeoEngine system health
+  app.get('/api/geo/health', (_req: Request, res: Response) => {
+    res.json({ok: true, ...geoEngine.getHealth()});
+  });
+
+  // GET /api/geo/events/stream - Real-time Server-Sent Events (SSE) pipeline
+  app.get('/api/geo/events/stream', (req: Request, res: Response) => {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
     });
-    app.use(vite.middlewares);
+    res.write('event: ready\ndata: {"status":"connected","engine":"FindMeGeoEngine"}\n\n');
+
+    // Send latest known events initially
+    const latest = geoEngine.getAllLatestEvents();
+    if (latest.length > 0) {
+      res.write(`event: snapshot\ndata: ${JSON.stringify({events: latest})}\n\n`);
+    }
+
+    const unsubscribe = geoEngine.subscribe((event) => {
+      res.write(`event: location\ndata: ${JSON.stringify(event)}\n\n`);
+    });
+
+    const keepAlive = setInterval(() => {
+      res.write(': keepalive\n\n');
+    }, 20000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      unsubscribe();
+    });
+  });
+
+  // Inbuilt 24/7 Secure IP Geolocator endpoint (supports public IPv4/IPv6, domains, or URLs)
+  app.post('/api/geo/ip-lookup', async (req: Request, res: Response) => {
+    const session = requireBurnerAuth(req, res);
+    if (!session) return;
+
+    try {
+      const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+      if (!query) {
+        res.status(400).json({error: 'Provide a public IP address, domain, or URL to geolocate.'});
+        return;
+      }
+
+      const lookup = await resolveTargetIpGeolocationSecure(query);
+
+      if (typeof lookup.geoIp.latitude === 'number' && typeof lookup.geoIp.longitude === 'number') {
+        geoEngine.ingestIpLocation({
+          entityId: `ip-lookup-${lookup.resolvedIp}`,
+          ip: lookup.resolvedIp,
+          lat: lookup.geoIp.latitude,
+          lng: lookup.geoIp.longitude,
+          city: lookup.geoIp.city,
+          country: lookup.geoIp.country,
+          org: lookup.geoIp.org ?? lookup.geoIp.isp,
+        });
+      }
+
+      const sealed = sealPayloadAes256(lookup, session.transportKey);
+      res.json({ok: true, sealed});
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Secure IP geolocation lookup failed.';
+      res.status(400).json({error: message});
+    }
+  });
+
+  // Consent-based Live Location Sharing & Authorized Sessions
+  app.post('/api/geo/share-location', async (req: Request, res: Response) => {
+    const session = requireBurnerAuth(req, res);
+    if (!session) return;
+
+    try {
+      const consent = Boolean(req.body?.consentGranted);
+      const lat = Number(req.body?.lat);
+      const lng = Number(req.body?.lng);
+      const accuracyMeters = typeof req.body?.accuracyMeters === 'number' ? req.body.accuracyMeters : undefined;
+      const displayName = typeof req.body?.displayName === 'string' ? req.body.displayName.trim().slice(0, 80) : session.handleDisplay;
+      const sessionId = typeof req.body?.sessionId === 'string' && req.body.sessionId.trim() ? req.body.sessionId.trim() : `session-${session.handleNormalized}`;
+
+      if (!consent) {
+        res.status(400).json({error: 'Explicit user consent is required to share GPS location.'});
+        return;
+      }
+
+      geoEngine.registerDevice(sessionId, session.handleNormalized, displayName);
+      geoEngine.startSharing(sessionId, session.handleNormalized, 60);
+
+      const result = geoEngine.ingestDeviceGps({
+        deviceId: sessionId,
+        ownerId: session.handleNormalized,
+        lat,
+        lng,
+        accuracy: accuracyMeters,
+        displayName,
+      });
+
+      if (!result.success) {
+        res.status(400).json({error: result.error});
+        return;
+      }
+
+      const sealed = sealPayloadAes256(result.event, session.transportKey);
+      res.json({ok: true, event: result.event, sealed});
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Location sharing update failed.';
+      res.status(400).json({error: message});
+    }
+  });
+
+  app.get('/api/geo/sessions', async (req: Request, res: Response) => {
+    const session = requireBurnerAuth(req, res);
+    if (!session) return;
+
+    try {
+      const events = geoEngine
+        .getAllLatestEvents()
+        .filter(
+          (e) =>
+            (e.source === 'device_gps' || e.source === 'user_share') &&
+            e.consent_status === 'authorized'
+        );
+
+      const seenSessionIds = new Set<string>();
+      const sessions = [];
+      for (const e of events) {
+        const sid = e.device_id || e.entity_id;
+        if (seenSessionIds.has(sid)) continue;
+        seenSessionIds.add(sid);
+        sessions.push({
+          sessionId: sid,
+          userId: e.entity_id,
+          displayName: typeof e.metadata?.display_name === 'string' ? e.metadata.display_name : e.entity_id,
+          lat: e.latitude,
+          lng: e.longitude,
+          accuracyMeters: e.accuracy_meters ?? undefined,
+          capturedAt: e.source_timestamp,
+          expiresAt: new Date(Date.parse(e.received_timestamp) + 30 * 60 * 1000).toISOString(),
+          status: e.freshness_status === 'current' ? ('live' as const) : ('stale' as const),
+          consentGranted: e.consent_status === 'authorized',
+        });
+      }
+
+      const sealed = sealPayloadAes256({sessions}, session.transportKey);
+      res.json({sessions, sealed});
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Could not retrieve location sessions.';
+      res.status(400).json({error: message});
+    }
+  });
+
+  app.post('/api/geo/revoke-session', async (req: Request, res: Response) => {
+    const session = requireBurnerAuth(req, res);
+    if (!session) return;
+
+    try {
+      const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : '';
+      if (sessionId) {
+        geoEngine.stopSharing(sessionId, session.handleNormalized);
+      }
+      const sealed = sealPayloadAes256({ok: true, revokedSessionId: sessionId}, session.transportKey);
+      res.json({ok: true, revokedSessionId: sessionId, sealed});
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Could not revoke session.';
+      res.status(400).json({error: message});
+    }
+  });
+
+  // Open-Source Public Environment Feeds (USGS, NASA EONET, NOAA, Open-Meteo, OpenSky, CelesTrak, OSM)
+  app.get('/api/geo/environment', async (req: Request, res: Response) => {
+    try {
+      const lat = Number(req.query.lat ?? 51.5074);
+      const lng = Number(req.query.lng ?? -0.1278);
+      const radiusKm = Number(req.query.radiusKm ?? 25);
+      const bundle = await getPublicEnvironmentBundle({lat, lng, radiusKm});
+
+      for (const eq of bundle.earthquakes.slice(0, 20)) {
+        geoEngine.ingestEvent({
+          entity_id: `usgs-eq-${eq.id}`,
+          device_id: 'usgs-seismic-network',
+          source: 'earthquake_usgs',
+          source_provider: 'USGS Earthquake Hazards Program (Public)',
+          latitude: eq.lat,
+          longitude: eq.lng,
+          source_timestamp: eq.time,
+          metadata: {
+            magnitude: eq.mag,
+            place: eq.place,
+            depthKm: eq.depthKm,
+            alert: eq.alert,
+            tsunami: eq.tsunami,
+          },
+        });
+      }
+
+      for (const hz of bundle.hazards.slice(0, 20)) {
+        geoEngine.ingestEvent({
+          entity_id: `nasa-hz-${hz.id}`,
+          device_id: 'nasa-eonet',
+          source: 'hazard_eonet',
+          source_provider: 'NASA Earth Observatory EONET (Public)',
+          latitude: hz.lat,
+          longitude: hz.lng,
+          source_timestamp: hz.date,
+          metadata: {
+            title: hz.title,
+            category: hz.category,
+            source: hz.source,
+            url: hz.url,
+          },
+        });
+      }
+
+      for (const w of bundle.weatherAlerts.slice(0, 15)) {
+        geoEngine.ingestEvent({
+          entity_id: `noaa-alert-${w.id}`,
+          device_id: 'noaa-nws-alerts',
+          source: 'weather_noaa',
+          source_provider: 'NOAA National Weather Service (Public)',
+          latitude: w.lat,
+          longitude: w.lng,
+          source_timestamp: w.effective,
+          metadata: {
+            event: w.event,
+            severity: w.severity,
+            urgency: w.urgency,
+            headline: w.headline,
+            areaDesc: w.areaDesc,
+          },
+        });
+      }
+
+      res.json(bundle);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Could not retrieve public environment telemetry.';
+      res.status(500).json({error: message});
+    }
+  });
+
+  app.get('/api/geo/earthquakes', async (_req: Request, res: Response) => {
+    try {
+      const result = await fetchUsgsEarthquakes();
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'USGS earthquake fetch failed.';
+      res.status(500).json({error: message});
+    }
+  });
+
+  app.get('/api/geo/hazards', async (_req: Request, res: Response) => {
+    try {
+      const result = await fetchNasaEonetHazards();
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'NASA EONET hazard fetch failed.';
+      res.status(500).json({error: message});
+    }
+  });
+
+  app.get('/api/geo/weather-alerts', async (_req: Request, res: Response) => {
+    try {
+      const result = await fetchNoaaWeatherAlerts();
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'NOAA weather alert fetch failed.';
+      res.status(500).json({error: message});
+    }
+  });
+
+  app.get('/api/geo/weather', async (req: Request, res: Response) => {
+    try {
+      const lat = Number(req.query.lat ?? 51.5074);
+      const lng = Number(req.query.lng ?? -0.1278);
+      const result = await fetchOpenMeteoWeather(lat, lng);
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Open-Meteo weather fetch failed.';
+      res.status(500).json({error: message});
+    }
+  });
+
+  app.post('/api/osint/activity-watch', async (req: Request, res: Response) => {
+    const session = requireBurnerAuth(req, res);
+    if (!session) return;
+
+    try {
+      const rawTargets = Array.isArray(req.body?.targets)
+        ? (req.body.targets as ActivityWatchTarget[])
+        : [];
+      if (rawTargets.length === 0) {
+        res.status(400).json({error: 'Select or add at least one public social handle to watch.'});
+        return;
+      }
+      const previousSnapshots =
+        req.body?.previousSnapshots && typeof req.body.previousSnapshots === 'object'
+          ? (req.body.previousSnapshots as Record<string, ActivitySnapshot>)
+          : undefined;
+
+      const report = await runActivityWatchCheck({
+        targets: rawTargets,
+        previousSnapshots,
+      });
+      const sealed = sealPayloadAes256(report, session.transportKey);
+      res.json({sealed});
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Public activity watch check failed.';
+      res.status(400).json({error: message});
+    }
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const viteReady = import('vite').then(({createServer: createViteServer}) =>
+      createViteServer({
+        server: {
+          middlewareMode: true,
+          allowedHosts: true,
+        },
+        appType: 'spa',
+      })
+    );
+    viteReady.catch((err) => {
+      console.error('Failed to initialize Vite dev middleware:', err);
+    });
+    app.use((req, res, next) => {
+      viteReady
+        .then((vite) => vite.middlewares(req, res, next))
+        .catch(next);
+    });
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
@@ -6018,8 +9193,8 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`FindMe running on http://0.0.0.0:${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`FindMe running on http://${HOST}:${PORT}`);
   });
 }
 

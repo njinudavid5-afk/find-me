@@ -22,11 +22,28 @@ export interface AiQueryInsight {
 
 export type WorkspaceView =
   | 'profiler'
+  | 'overwatch'
+  | 'threat_intel'
   | 'graph'
   | 'global'
   | 'framework'
   | 'lab'
-  | 'dossiers';
+  | 'dossiers'
+  | 'digital_rescue'
+  | 'open_map';
+
+export interface OpenMapLocationSession {
+  sessionId: string;
+  userId: string;
+  displayName: string;
+  lat: number;
+  lng: number;
+  accuracyMeters?: number;
+  capturedAt: string;
+  expiresAt: string;
+  status: 'live' | 'stale' | 'offline' | 'revoked';
+  consentGranted: boolean;
+}
 
 export type ProfilerCategory =
   | 'overview'
@@ -78,11 +95,29 @@ export interface VerityReport {
 export interface ChronosEvent {
   id: string;
   timestamp: string;
-  category: 'registration' | 'certificate' | 'archive' | 'account' | 'exif' | 'network' | 'session';
+  category:
+    | 'registration'
+    | 'certificate'
+    | 'archive'
+    | 'account'
+    | 'exif'
+    | 'network'
+    | 'location'
+    | 'session';
   title: string;
   description: string;
   source: string;
   evidenceUrl?: string;
+  locationText?: string;
+  latitude?: number;
+  longitude?: number;
+  signalType?:
+    | 'profile_bio'
+    | 'public_post'
+    | 'checkin_geotag'
+    | 'landmark'
+    | 'exif_geotag'
+    | 'network';
 }
 
 export interface BusinessAssetLink {
@@ -230,6 +265,10 @@ export interface GeoIpSummary {
   org?: string;
   isp?: string;
   reverseDns?: string;
+  resolvedHost?: string;
+  attribution?: string;
+  locationRole?: 'target_direct_ip' | 'hosting_server' | 'social_platform_cdn' | 'mail_server';
+  updatedAt?: string;
 }
 
 export interface HttpSurfaceSummary {
@@ -273,11 +312,26 @@ export interface PlatformPresence {
     | 'Tech'
     | 'Fediverse'
     | 'Security';
-  status: 'found' | 'not_found' | 'check_link' | 'rate_limited' | 'error';
+  status: 'found' | 'not_found' | 'rate_limited' | 'error';
   url: string;
+  handle?: string;
+  displayName?: string;
+  bio?: string;
+  highlights?: string[];
+  verifiedLinks?: string[];
   summary?: string;
   avatarUrl?: string;
   provider?: string;
+  locationLabel?: string;
+  locationSource?: string;
+  locationPrecision?: 'exact_venue' | 'city_region' | 'country' | 'private';
+  latitude?: number;
+  longitude?: number;
+  resolvedAddress?: string;
+  associatedFrom?: string;
+  publicPostClues?: UsernameLocationClue[];
+  matchConfidence?: 'corroborated' | 'probable' | 'uncorrelated';
+  disambiguationNote?: string;
   metadata?: Record<string, string | number>;
 }
 
@@ -450,7 +504,7 @@ export interface MacAddressIntel {
 export interface InvestigationEntity {
   id: string;
   label: string;
-  type: 'target' | 'ip' | 'domain' | 'subdomain' | 'mx' | 'ns' | 'registrar' | 'asn' | 'social' | 'cert' | 'tech' | 'email' | 'phone' | 'financial' | 'mac';
+  type: 'target' | 'ip' | 'domain' | 'subdomain' | 'mx' | 'ns' | 'registrar' | 'asn' | 'social' | 'cert' | 'tech' | 'email' | 'phone' | 'financial' | 'mac' | 'threat_ioc';
   relation: string;
   pivotable: boolean;
   pivotType?: TargetType;
@@ -512,6 +566,15 @@ export interface UsernameLocationClue {
   source: string;
   locationText: string;
   confidence: 'high' | 'medium' | 'low';
+  signalType?:
+    | 'profile_bio'
+    | 'public_post'
+    | 'checkin_geotag'
+    | 'landmark'
+    | 'exif_geotag'
+    | 'network';
+  publishedAt?: string;
+  platform?: string;
   evidenceUrl?: string;
   snippet?: string;
   latitude?: number;
@@ -552,13 +615,224 @@ export interface ExecutiveSubjectProfile {
   confidenceGrade: 'A1 Registry Grounded' | 'B2 Sourced Public Knowledge' | 'C3 Working Intelligence';
 }
 
+export interface ThreatIocCorrelationMatch {
+  ioc: string;
+  iocType: 'ip' | 'domain' | 'url' | 'hash' | 'cve';
+  feedSource: string;
+  malwareFamily?: string;
+  threatType: string;
+  confidence: number;
+  severity: 'critical' | 'high' | 'medium' | 'low';
+  firstSeen?: string;
+  lastSeen?: string;
+  tags: string[];
+  referenceUrl?: string;
+  details?: string;
+}
+
+export interface ThreatFeedStatus {
+  source: string;
+  category:
+    | 'Botnet / C2'
+    | 'Malware URLs'
+    | 'Malware Hashes'
+    | 'IOC Aggregator'
+    | 'Anonymizer / Scanner'
+    | 'Hijacked Netblocks'
+    | 'Exploited CVEs';
+  status: 'hit' | 'clean' | 'unavailable';
+  entriesIndexed: number;
+  latencyMs: number;
+  checkedAt: string;
+}
+
+export interface ThreatIntelFeedReport {
+  correlatedIocs: string[];
+  matches: ThreatIocCorrelationMatch[];
+  feedsChecked: ThreatFeedStatus[];
+  activeMalwareMatches: number;
+  cisaKevMatches: number;
+  generatedAt: string;
+}
+
+export interface LiveThreatPulseItem {
+  ioc: string;
+  iocType: 'ip' | 'domain' | 'url' | 'hash' | 'cve';
+  feedSource: string;
+  malwareFamily?: string;
+  threatType: string;
+  tags: string[];
+  firstSeen?: string;
+  confidence?: number;
+  referenceUrl?: string;
+  severity: 'critical' | 'high' | 'medium' | 'low';
+}
+
+export interface AutonomousHopStep {
+  hop: number;
+  action: string;
+  target: string;
+  targetType: TargetType;
+  outcome: 'resolved' | 'skipped' | 'no_new_data';
+  findings: string;
+}
+
+export interface ImageLandmarkClue {
+  landmark: string;
+  regionOrCountry?: string;
+  clueType: 'landmark' | 'signage' | 'architecture' | 'environment';
+  confidence: 'high' | 'medium' | 'low';
+  evidence: string;
+  lat?: number;
+  lng?: number;
+  resolvedAddress?: string;
+}
+
+export interface FaceCorrelationBundle {
+  summary: string;
+  visualPerceptualHash: string;
+  faces: DetectedFaceInfo[];
+  exifLocation?: FileLocationClue;
+  geotagStatus?: 'gps_verified' | 'coordinates_found' | 'no_geotag';
+  captureTimestamp?: string;
+  landmarkClues?: ImageLandmarkClue[];
+  allLocationClues?: FileLocationClue[];
+  deviceClues: string[];
+  extractedTargets: ExtractedFileTarget[];
+}
+
+export interface SearchTargetHints {
+  targetName?: string;
+  preferredSite?: string;
+  locationHint?: string;
+  ipAddress?: string;
+  metaUsernames?: string[];
+  facePhoto?: {
+    fileName: string;
+    mimeType: string;
+    dataBase64: string;
+  };
+  autoPilot?: boolean;
+}
+
+export interface NearbyCameraSignal {
+  id: string;
+  title: string;
+  cameraType: 'surveillance' | 'traffic' | 'webcam' | 'public_stream';
+  lat: number;
+  lng: number;
+  distanceKm: number;
+  operator?: string;
+  direction?: string;
+  surveillanceZone?: string;
+  mapUrl: string;
+  streetViewUrl: string;
+  streamOrSourceUrl?: string;
+  source: string;
+}
+
+export interface OverheadSatelliteSignal {
+  noradId: number;
+  name: string;
+  category: 'Station' | 'EO Imaging' | 'Weather' | 'Comms & Nav';
+  lat: number;
+  lng: number;
+  altitudeKm: number;
+  velocityKms: number;
+  elevationDeg: number;
+  azimuthDeg: number;
+  groundRangeKm: number;
+  overheadStatus: 'directly_overhead' | 'in_horizon' | 'approaching';
+  footprintRadiusKm: number;
+  source: string;
+}
+
+export interface NearbyAircraftSignal {
+  icao24: string;
+  callsign: string;
+  originCountry: string;
+  lat: number;
+  lng: number;
+  altitudeMeters?: number;
+  velocityMs?: number;
+  headingDeg?: number;
+  distanceKm: number;
+  source: string;
+}
+
+export interface GeoOverwatchReport {
+  anchorLat: number;
+  anchorLng: number;
+  anchorLabel: string;
+  anchorSource: string;
+  radiusKm: number;
+  checkedAt: string;
+  cameras: NearbyCameraSignal[];
+  satellites: OverheadSatelliteSignal[];
+  aircraft: NearbyAircraftSignal[];
+  warnings: string[];
+}
+
+export interface ActivityWatchTarget {
+  id: string;
+  platform: string;
+  handle: string;
+  url: string;
+}
+
+export interface ActivitySnapshot {
+  targetId: string;
+  platform: string;
+  handle: string;
+  url: string;
+  checkedAt: string;
+  probeStatus: 'accessible' | 'rate_limited' | 'not_found' | 'unsupported';
+  signalMethod: string;
+  fingerprint: string;
+  latestActivityAt?: string;
+  latestActivityLabel?: string;
+  statsSummary?: string;
+  onlineState?: 'active_recently' | 'live_now' | 'unknown';
+}
+
+export interface ActivityAlertEvent {
+  id: string;
+  targetId: string;
+  platform: string;
+  handle: string;
+  url: string;
+  detectedAt: string;
+  changeType:
+    | 'new_activity_timestamp'
+    | 'presence_updated'
+    | 'stats_changed'
+    | 'profile_updated';
+  confidence: 'high' | 'medium';
+  summary: string;
+  previousValue?: string;
+  currentValue?: string;
+  signalMethod: string;
+}
+
+export interface ActivityWatchCheckResponse {
+  checkedAt: string;
+  snapshots: ActivitySnapshot[];
+  alerts: ActivityAlertEvent[];
+  warnings: string[];
+}
+
 export interface InvestigationResult {
+  geoOverwatch?: GeoOverwatchReport;
   target: string;
   detectedType: TargetType;
   timestamp: string;
   durationMs: number;
   warnings: string[];
+  activeHints?: SearchTargetHints;
   threatAssessment?: ThreatAssessment;
+  threatIntel?: ThreatIntelFeedReport;
+  autonomousLog?: AutonomousHopStep[];
+  faceIntel?: FaceCorrelationBundle;
   multiHopGraph?: {
     nodes: MultiHopNode[];
     links: Array<{source: string; target: string; relation: string}>;
@@ -589,6 +863,14 @@ export interface InvestigationResult {
   publicRecords?: PublicRecordCheck[];
   subjectPortraits?: SubjectPortrait[];
   profileLocations?: UsernameLocationClue[];
+  entityDisambiguation?: {
+    status: 'locked_target' | 'disambiguated_by_filter' | 'ambiguous';
+    targetPersona: string;
+    corroboratedCount: number;
+    uncorrelatedCount: number;
+    activeConstraints: string[];
+    summary: string;
+  };
   aiInsight?: AiQueryInsight;
   entities: InvestigationEntity[];
 }
@@ -686,6 +968,8 @@ export interface FileLocationClue {
   source: string;
   lat?: number;
   lng?: number;
+  signalType?: 'exif_geotag' | 'written_coords' | 'landmark' | 'visual_clue';
+  publishedAt?: string;
 }
 
 export interface ReverseFaceSearchLink {
@@ -743,9 +1027,156 @@ export interface FileAnalysisResult {
   summary: string;
   targets: ExtractedFileTarget[];
   exifTags?: Array<{ tag: string; value: string }>;
+  geotagStatus?: 'gps_verified' | 'coordinates_found' | 'no_geotag';
+  captureTimestamp?: string;
+  landmarkClues?: ImageLandmarkClue[];
   deviceClues?: string[];
   locationClues?: FileLocationClue[];
   faceRecognition?: FaceRecognitionIntel;
 }
+
+// -------------------------------------------------------------
+// UNIFIED FINDME GEOSPATIAL ENGINE SPECIFICATION (DIRECTIVE 11)
+// -------------------------------------------------------------
+
+export type GeoSourceKind =
+  | 'device_gps'
+  | 'social_import'
+  | 'aviation_adsb'
+  | 'camera_public'
+  | 'satellite_pass'
+  | 'exif_metadata'
+  | 'ip_approximate'
+  | 'user_share'
+  | 'earthquake_usgs'
+  | 'hazard_eonet'
+  | 'weather_noaa'
+  | 'weather_meteo';
+
+export interface UnifiedLocationEvent {
+  event_id: string;
+  entity_id: string;
+  device_id: string;
+  source: GeoSourceKind;
+  source_provider: string;
+  latitude: number;
+  longitude: number;
+  accuracy_meters?: number | null;
+  altitude_meters?: number | null;
+  heading_deg?: number | null;
+  speed_mps?: number | null;
+  source_timestamp: string;
+  received_timestamp: string;
+  verification_status: 'verified' | 'unverified' | 'approximate';
+  freshness_status: 'current' | 'stale' | 'historical' | 'expired';
+  consent_status: 'authorized' | 'public_sensor' | 'revoked' | 'pending';
+  metadata: Record<string, unknown>;
+}
+
+export interface RegisteredGeoDevice {
+  device_id: string;
+  owner_id: string;
+  device_name: string;
+  registered_at: string;
+  sharing_enabled: boolean;
+  sharing_expires_at?: string;
+  last_event?: UnifiedLocationEvent;
+}
+
+export interface GeoEntityRecord {
+  entity_id: string;
+  name: string;
+  entity_type: 'person' | 'target' | 'operator' | 'asset' | 'aircraft' | 'sensor' | 'environmental';
+  latest_location?: UnifiedLocationEvent;
+  location_count: number;
+  last_updated: string;
+}
+
+export interface GeoEngineSourceStatus {
+  source_id: string;
+  name: string;
+  category: 'gps' | 'aviation' | 'cameras' | 'satellites' | 'exif' | 'social' | 'ip' | 'earthquakes' | 'hazards' | 'weather';
+  enabled: boolean;
+  status: 'online' | 'degraded' | 'offline' | 'unconfigured';
+  message: string;
+  last_check: string;
+  record_count: number;
+  latency_ms?: number;
+}
+
+export interface EarthquakeRecord {
+  id: string;
+  place: string;
+  mag: number;
+  lat: number;
+  lng: number;
+  depthKm: number;
+  time: string;
+  alert: string | null;
+  tsunami: number;
+  url: string;
+}
+
+export interface HazardEventRecord {
+  id: string;
+  title: string;
+  category: string;
+  lat: number;
+  lng: number;
+  date: string;
+  source: string;
+  url?: string;
+}
+
+export interface SevereWeatherAlertRecord {
+  id: string;
+  event: string;
+  headline: string;
+  severity: 'Extreme' | 'Severe' | 'Moderate' | 'Minor' | 'Unknown';
+  urgency: string;
+  areaDesc: string;
+  lat: number;
+  lng: number;
+  effective: string;
+  expires: string;
+}
+
+export interface WeatherTelemetry {
+  temperatureC: number;
+  humidityPercent: number;
+  windSpeedKmh: number;
+  weatherCode: number;
+  weatherDesc: string;
+  aqi: number;
+  pm25: number;
+  pm10: number;
+  lat: number;
+  lng: number;
+  timestamp: string;
+}
+
+export interface PublicEnvironmentBundle {
+  earthquakes: EarthquakeRecord[];
+  hazards: HazardEventRecord[];
+  weatherAlerts: SevereWeatherAlertRecord[];
+  weatherTelemetry: WeatherTelemetry | null;
+  aircraft: NearbyAircraftSignal[];
+  satellites: OverheadSatelliteSignal[];
+  cameras: NearbyCameraSignal[];
+  sourceStatuses: GeoEngineSourceStatus[];
+  timestamp: string;
+}
+
+export interface IpGeolocationLookupResult {
+  query: string;
+  resolvedIp: string;
+  resolvedHost?: string;
+  attribution: string;
+  geoIp: GeoIpSummary;
+  ipOsint?: IpOsintIntel;
+  rdap?: RdapSummary;
+  timestamp: string;
+}
+
 
 

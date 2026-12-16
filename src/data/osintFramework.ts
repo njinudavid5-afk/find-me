@@ -26,15 +26,6 @@ export const FRAMEWORK_CATEGORIES = [
 export const OSINT_FRAMEWORK_TOOLS: FrameworkTool[] = [
   // Username
   {
-    id: 'checkusername-io',
-    name: 'CheckUsername.io',
-    category: 'Username',
-    subcategory: 'Username Search Engines',
-    description: 'Check username availability and social profile links across 40+ platforms.',
-    urlTemplate: 'https://checkusername.io/social-name-checker?username={username}',
-    supportedTypes: ['username'],
-  },
-  {
     id: 'namechk',
     name: 'Namechk',
     category: 'Username',

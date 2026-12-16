@@ -1,32 +1,66 @@
 import React, {useState} from 'react';
 import {Eye, EyeOff, KeyRound, Lock, RefreshCw, ShieldCheck, UserPlus} from 'lucide-react';
 
+export interface BurnerAuthSession {
+  handle: string;
+  token: string;
+  transportKeyBase64: string;
+  passphrase: string;
+}
+
 interface BurnerAuthScreenProps {
   isDark: boolean;
   terminatedNotice: boolean;
-  onAuthenticated: (session: {
-    handle: string;
-    token: string;
-    transportKeyBase64: string;
-    passphrase: string;
-  }) => void;
+  onAuthenticated: (session: BurnerAuthSession) => void;
 }
 
-const ADJECTIVES = ['amber', 'quiet', 'silver', 'north', 'cedar', 'lunar', 'frost', 'swift'];
-const NOUNS = ['owl', 'fox', 'lynx', 'falcon', 'atlas', 'river', 'raven', 'horizon'];
+const PREFIXES = [
+  'cipher', 'ghost', 'nexus', 'pulse', 'orbit', 'vector', 'zenith', 'quantum',
+  'apex', 'vortex', 'helix', 'crypto', 'shadow', 'strata', 'beacon', 'prism',
+  'ember', 'stellar', 'glitch', 'sigma', 'tau', 'omega', 'delta', 'titan'
+];
+
+const CODES = [
+  'alpha', 'beta', 'gamma', 'lambda', 'nova', 'solaris', 'triton', 'valkyrie',
+  'epoch', 'synergy', 'matrix', 'core', 'syntax', 'node', 'packet', 'proxy'
+];
 
 function generateBurnerHandle(): string {
-  const adj = ADJECTIVES[Math.floor(Math.random() * ADJECTIVES.length)];
-  const noun = NOUNS[Math.floor(Math.random() * NOUNS.length)];
-  const num = Math.floor(100 + Math.random() * 900);
-  return `${adj}-${noun}-${num}`;
+  const p1 = PREFIXES[Math.floor(Math.random() * PREFIXES.length)];
+  const p2 = CODES[Math.floor(Math.random() * CODES.length)];
+  const randHex = Math.floor(Math.random() * 0xffff).toString(16).padStart(4, '0');
+  const randNum = Math.floor(1000 + Math.random() * 9000);
+  return `${p1}-${p2}-${randHex}-${randNum}`;
 }
 
 function generateStrongPassphrase(): string {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$%';
-  const arr = new Uint32Array(18);
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const lower = 'abcdefghijkmnpqrstuvwxyz';
+  const digits = '23456789';
+  const specials = '!@#$%^&*()_+-=[]{}|;:,.<>?';
+  const allChars = upper + lower + digits + specials;
+  
+  const arr = new Uint32Array(24);
   crypto.getRandomValues(arr);
-  return Array.from(arr, (n) => chars[n % chars.length]).join('');
+  
+  let result = '';
+  // Ensure diversity
+  result += upper[arr[0] % upper.length];
+  result += lower[arr[1] % lower.length];
+  result += digits[arr[2] % digits.length];
+  result += specials[arr[3] % specials.length];
+  
+  for (let i = 4; i < 24; i++) {
+    result += allChars[arr[i] % allChars.length];
+  }
+  
+  // Shuffle result deterministically using Fisher-Yates with crypto random
+  const resArr = result.split('');
+  for (let i = resArr.length - 1; i > 0; i--) {
+    const j = arr[i] % (i + 1);
+    [resArr[i], resArr[j]] = [resArr[j], resArr[i]];
+  }
+  return resArr.join('');
 }
 
 export const BurnerAuthScreen: React.FC<BurnerAuthScreenProps> = ({
