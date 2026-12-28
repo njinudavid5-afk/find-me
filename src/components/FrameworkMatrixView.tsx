@@ -9,10 +9,13 @@ import type {
   FrameworkCheckStatus,
   HeaderTraceResponse,
   InvestigationResult,
+  MapFocusRequest,
   MyIpTelemetry,
+  PinnedObservable,
   TargetType,
 } from '../types/osint';
 import {type LabHelperTab, LabView} from './LabView';
+import type {UnifiedMapMarker} from './UnifiedGeospatialMap';
 
 interface FrameworkMatrixViewProps {
   activeTarget: string;
@@ -28,6 +31,9 @@ interface FrameworkMatrixViewProps {
   onMyIpTelemetry?: (telemetry: MyIpTelemetry) => void;
   onInvestigationCaptured?: (result: InvestigationResult) => void;
   onHeaderTraceCaptured?: (trace: HeaderTraceResponse) => void;
+  onPinObservable?: (obs: Omit<PinnedObservable, 'id' | 'addedAt'>) => void;
+  pinnedValues?: Set<string>;
+  onSendToOpenMap?: (markers: UnifiedMapMarker[], focus?: MapFocusRequest) => void;
   authSession?: {
     token: string;
     transportKeyBase64: string;
@@ -48,6 +54,9 @@ export const FrameworkMatrixView: React.FC<FrameworkMatrixViewProps> = ({
   onMyIpTelemetry,
   onInvestigationCaptured,
   onHeaderTraceCaptured,
+  onPinObservable,
+  pinnedValues,
+  onSendToOpenMap,
   authSession,
 }) => {
   const [section, setSection] = useState<'directory' | 'helpers'>(initialSection);
@@ -115,6 +124,9 @@ export const FrameworkMatrixView: React.FC<FrameworkMatrixViewProps> = ({
           onMyIpTelemetry={onMyIpTelemetry}
           onInvestigationCaptured={onInvestigationCaptured}
           onHeaderTraceCaptured={onHeaderTraceCaptured}
+          onPinObservable={onPinObservable}
+          pinnedValues={pinnedValues}
+          onSendToOpenMap={onSendToOpenMap}
           authSession={authSession}
         />
       ) : (

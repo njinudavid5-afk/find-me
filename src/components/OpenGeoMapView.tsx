@@ -29,6 +29,7 @@ import {
 import type {
   InvestigationResult,
   IpGeolocationLookupResult,
+  MapFocusRequest,
   MyIpTelemetry,
   OpenMapLocationSession,
   PinnedObservable,
@@ -37,6 +38,7 @@ import type {
 } from '../types/osint';
 import {decryptTransportAes256, type SealedAesPayload} from '../utils/cryptoVault';
 import {UnifiedGeospatialMap, type UnifiedMapMarker} from './UnifiedGeospatialMap';
+import {SolarChronoPanel} from './SolarChronoPanel';
 
 interface OpenGeoMapViewProps {
   authSession: {
@@ -52,6 +54,9 @@ interface OpenGeoMapViewProps {
   pinnedValues: Set<string>;
   isDark?: boolean;
   onPivotTarget?: (target: string, type?: TargetType) => void;
+  extraMarkers?: UnifiedMapMarker[];
+  focusRequest?: MapFocusRequest | null;
+  onOpenVisualGeo?: () => void;
 }
 
 function formatUtcShort(iso?: string): string {
@@ -71,6 +76,9 @@ export const OpenGeoMapView: React.FC<OpenGeoMapViewProps> = ({
   pinnedValues,
   isDark = false,
   onPivotTarget,
+  extraMarkers = [],
+  focusRequest = null,
+  onOpenVisualGeo,
 }) => {
   const [bundle, setBundle] = useState<PublicEnvironmentBundle | null>(null);
   const [sessions, setSessions] = useState<OpenMapLocationSession[]>([]);
@@ -348,6 +356,11 @@ export const OpenGeoMapView: React.FC<OpenGeoMapViewProps> = ({
       seenIds.add(marker.id);
       list.push(marker);
     };
+
+    // 0. Visual Geolocation / Frame Forensic Candidates
+    for (const vm of extraMarkers) {
+      pushUnique(vm);
+    }
 
     // 1. Active Target Public Locations (EXIF, Social Location Disclosures, BSSID)
     if (
@@ -692,6 +705,7 @@ export const OpenGeoMapView: React.FC<OpenGeoMapViewProps> = ({
     sessions,
     showPublicEnvironment,
     bundle,
+    extraMarkers,
   ]);
 
   const featuredIpResult = manualIpResults[0] ?? null;
@@ -717,6 +731,17 @@ export const OpenGeoMapView: React.FC<OpenGeoMapViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {onOpenVisualGeo && (
+              <button
+                type="button"
+                onClick={onOpenVisualGeo}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-teal-500/40 bg-teal-500/10 text-teal-700 dark:text-teal-300 hover:bg-teal-500/20 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Video className="w-3.5 h-3.5" />
+                <span>Video &amp; Visual Geo</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={handleToggleLiveSharing}
@@ -1153,6 +1178,7 @@ export const OpenGeoMapView: React.FC<OpenGeoMapViewProps> = ({
         onLiveGpsChange={setLocalGps}
         onPinObservable={onPinObservable}
         pinnedValues={pinnedValues}
+        focusRequest={focusRequest}
       />
 
       {/* Consent-Based Device GPS Sharing + Source Health & Attribution */}
@@ -1297,6 +1323,11 @@ export const OpenGeoMapView: React.FC<OpenGeoMapViewProps> = ({
           </div>
         </section>
       </div>
+
+      <SolarChronoPanel
+        initialLat={activeResult?.geoIp?.latitude ?? myIpTelemetry?.geoIp?.latitude ?? -1.2921}
+        initialLng={activeResult?.geoIp?.longitude ?? myIpTelemetry?.geoIp?.longitude ?? 36.8219}
+      />
     </div>
   );
 };

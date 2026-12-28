@@ -1,0 +1,387 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Non-sensitive workspace profile for an authenticated user (PII isolated in private subcollection).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "policyAccepted": {
+          "type": "boolean"
+        },
+        "policyVersion": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "policyAccepted", "policyVersion", "createdAt", "updatedAt"]
+    },
+    "UserPrivatePii": {
+      "title": "UserPrivatePii",
+      "description": "Isolated PII record containing user email and auth provider metadata.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "providerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "providerId", "createdAt", "updatedAt"]
+    },
+    "CloudDossier": {
+      "title": "CloudDossier",
+      "description": "Compact cloud-synced OSINT investigation dossier (no raw binary media blobs).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "tlp": {
+          "type": "string",
+          "enum": ["TLP:CLEAR", "TLP:GREEN", "TLP:AMBER", "TLP:RED"]
+        },
+        "primaryTarget": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "primaryType": {
+          "type": "string",
+          "enum": ["domain", "ip", "email", "username", "hash", "url", "phone", "mpesa", "mac"]
+        },
+        "summaryNotes": {
+          "type": "string",
+          "maxLength": 10000
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "archived"]
+        },
+        "observableCount": {
+          "type": "number"
+        },
+        "tags": {
+          "type": "array",
+          "description": "Up to 10 short classification tags."
+        },
+        "integrityDigest": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "tlp",
+        "primaryTarget",
+        "primaryType",
+        "summaryNotes",
+        "status",
+        "observableCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudObservable": {
+      "title": "CloudObservable",
+      "description": "Pinned observable belonging to a parent CloudDossier.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dossierId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "value": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "obsType": {
+          "type": "string",
+          "enum": ["domain", "ip", "email", "username", "hash", "url", "phone", "mpesa", "mac", "note", "entity", "financial"]
+        },
+        "relation": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "sourceTarget": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "sourceAttribution": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "reliabilityTier": {
+          "type": "string",
+          "enum": ["A1", "B2", "C3", "D4"]
+        },
+        "sha256Integrity": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "dossierId", "value", "obsType", "relation", "sourceTarget", "createdAt"]
+    },
+    "CloudAuditEntry": {
+      "title": "CloudAuditEntry",
+      "description": "Append-only tamper-evident audit trail entry for cloud sync and compliance.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "targetSummary": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "outcome": {
+          "type": "string",
+          "enum": ["success", "denied", "rate_limited", "error"]
+        },
+        "entryHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "prevHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "action", "targetSummary", "outcome", "entryHash", "prevHash", "createdAt"]
+    },
+    "AdminRegistry": {
+      "title": "AdminRegistry",
+      "description": "Trusted administrator membership registry document keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "grantedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "grantedBy", "createdAt"]
+    },
+    "WorkspaceRef": {
+      "title": "WorkspaceRef",
+      "description": "User-scoped pointer to a joined collaborative workspace.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "role": { "type": "string", "enum": ["owner", "analyst", "viewer"] },
+        "joinedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "workspaceId", "workspaceName", "role", "joinedAt"]
+    },
+    "TeamWorkspace": {
+      "title": "TeamWorkspace",
+      "description": "Collaborative multi-user OSINT team workspace.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "description": { "type": "string", "maxLength": 500 },
+        "memberCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "description", "memberCount", "createdAt", "updatedAt"]
+    },
+    "WorkspaceMember": {
+      "title": "WorkspaceMember",
+      "description": "Non-PII member role entry inside a collaborative workspace.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "role": { "type": "string", "enum": ["owner", "analyst", "viewer"] },
+        "joinedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "workspaceId", "displayName", "role", "joinedAt"]
+    },
+    "SharedCase": {
+      "title": "SharedCase",
+      "description": "Collaborative team investigation case inside a workspace.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "tlp": { "type": "string", "enum": ["TLP:CLEAR", "TLP:GREEN", "TLP:AMBER", "TLP:RED"] },
+        "primaryTarget": { "type": "string", "maxLength": 256 },
+        "status": { "type": "string", "enum": ["open", "investigating", "resolved", "archived"] },
+        "summaryNotes": { "type": "string", "maxLength": 10000 },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdByName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "title", "tlp", "primaryTarget", "status", "summaryNotes", "createdByUid", "createdByName", "createdAt", "updatedAt"]
+    },
+    "CaseNote": {
+      "title": "CaseNote",
+      "description": "Real-time collaborative finding or lead note on a shared team case.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "caseId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "noteType": { "type": "string", "enum": ["finding", "lead", "verification", "ioc"] },
+        "body": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "caseId", "authorUid", "authorName", "noteType", "body", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "UserProfile" },
+      "description": "Non-PII profile document keyed by Firebase Auth UID."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "UserPrivatePii" },
+      "description": "Isolated PII subcollection (strictly owner or admin read/write)."
+    },
+    "/users/{userId}/dossiers/{dossierId}": {
+      "schema": { "$ref": "CloudDossier" },
+      "description": "Cloud-synced investigation dossiers owned by the user."
+    },
+    "/users/{userId}/dossiers/{dossierId}/observables/{obsId}": {
+      "schema": { "$ref": "CloudObservable" },
+      "description": "Pinned observables scoped to a parent dossier with Master Gate verification."
+    },
+    "/users/{userId}/auditLogs/{logId}": {
+      "schema": { "$ref": "CloudAuditEntry" },
+      "description": "Append-only immutable audit logs per authenticated user."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "AdminRegistry" },
+      "description": "Trusted administrator registry documents."
+    },
+    "/users/{userId}/workspaceRefs/{workspaceId}": {
+      "schema": { "$ref": "WorkspaceRef" },
+      "description": "Pointers to team workspaces the user belongs to."
+    },
+    "/workspaces/{workspaceId}": {
+      "schema": { "$ref": "TeamWorkspace" },
+      "description": "Shared collaborative team workspaces."
+    },
+    "/workspaces/{workspaceId}/members/{memberUid}": {
+      "schema": { "$ref": "WorkspaceMember" },
+      "description": "Workspace member roles and display names (no PII)."
+    },
+    "/workspaces/{workspaceId}/cases/{caseId}": {
+      "schema": { "$ref": "SharedCase" },
+      "description": "Collaborative team investigation cases."
+    },
+    "/workspaces/{workspaceId}/cases/{caseId}/notes/{noteId}": {
+      "schema": { "$ref": "CaseNote" },
+      "description": "Real-time findings and timeline notes on shared cases."
+    }
+  }
+}

@@ -5,6 +5,7 @@ import {
   Copy,
   Crosshair,
   FileImage,
+  Film,
   Globe,
   KeyRound,
   Lock,
@@ -18,7 +19,9 @@ import type {
   DecryptedFileResult,
   HeaderTraceResponse,
   InvestigationResult,
+  MapFocusRequest,
   MyIpTelemetry,
+  PinnedObservable,
   TargetType,
 } from '../types/osint';
 import {decryptTransportAes256, type SealedAesPayload} from '../utils/cryptoVault';
@@ -33,8 +36,10 @@ import {
   refangIoc,
 } from '../utils/forensics';
 import {OpenSourceMap, type OpenSourceMapMarker} from './OpenSourceMap';
+import type {UnifiedMapMarker} from './UnifiedGeospatialMap';
+import {VisualGeoWorkbench} from './VisualGeoWorkbench';
 
-export type LabHelperTab = 'ipcheck' | 'headers' | 'exif' | 'dorks' | 'crypto';
+export type LabHelperTab = 'visual_geo' | 'ipcheck' | 'headers' | 'exif' | 'dorks' | 'crypto';
 
 interface LabViewProps {
   activeTarget: string;
@@ -46,6 +51,9 @@ interface LabViewProps {
   onMyIpTelemetry?: (telemetry: MyIpTelemetry) => void;
   onInvestigationCaptured?: (result: InvestigationResult) => void;
   onHeaderTraceCaptured?: (trace: HeaderTraceResponse) => void;
+  onPinObservable?: (obs: Omit<PinnedObservable, 'id' | 'addedAt'>) => void;
+  pinnedValues?: Set<string>;
+  onSendToOpenMap?: (markers: UnifiedMapMarker[], focus?: MapFocusRequest) => void;
   authSession?: {
     token: string;
     transportKeyBase64: string;
@@ -72,6 +80,9 @@ export const LabView: React.FC<LabViewProps> = ({
   onMyIpTelemetry,
   onInvestigationCaptured,
   onHeaderTraceCaptured,
+  onPinObservable,
+  pinnedValues,
+  onSendToOpenMap,
   authSession,
 }) => {
   const [tab, setTab] = useState<LabHelperTab>(initialTab);
@@ -446,6 +457,7 @@ export const LabView: React.FC<LabViewProps> = ({
         <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-x-auto">
           {(
             [
+              ['visual_geo', 'Video & Visual Geo', Film],
               ['ipcheck', 'IP Checker & Email Relay', Globe],
               ['headers', 'Email Header Tracer', MailSearch],
               ['exif', 'Image & EXIF Forensics', FileImage],
@@ -468,6 +480,17 @@ export const LabView: React.FC<LabViewProps> = ({
           ))}
         </div>
       </div>
+
+      {tab === 'visual_geo' && (
+        <VisualGeoWorkbench
+          authSession={authSession}
+          isDark={isDark}
+          onPivotTarget={onPivotTarget}
+          onPinObservable={onPinObservable}
+          pinnedValues={pinnedValues}
+          onSendToOpenMap={onSendToOpenMap}
+        />
+      )}
 
       {/* TAB 1: LIVE IP CHECKER & GMAIL / EMAIL RELAY SCANNER */}
       {tab === 'ipcheck' && (

@@ -30,7 +30,9 @@ export type WorkspaceView =
   | 'lab'
   | 'dossiers'
   | 'digital_rescue'
-  | 'open_map';
+  | 'open_map'
+  | 'team_workspace'
+  | 'trust_center';
 
 export interface OpenMapLocationSession {
   sessionId: string;
@@ -1051,7 +1053,8 @@ export type GeoSourceKind =
   | 'earthquake_usgs'
   | 'hazard_eonet'
   | 'weather_noaa'
-  | 'weather_meteo';
+  | 'weather_meteo'
+  | 'visual_geo';
 
 export interface UnifiedLocationEvent {
   event_id: string;
@@ -1177,6 +1180,143 @@ export interface IpGeolocationLookupResult {
   rdap?: RdapSummary;
   timestamp: string;
 }
+
+export interface VideoContainerMetadata {
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  containerFormat: 'mp4_mov' | 'webm_mkv' | 'unknown';
+  majorBrand?: string;
+  compatibleBrands: string[];
+  durationSeconds?: number;
+  creationTimeUtc?: string;
+  modificationTimeUtc?: string;
+  deviceMake?: string;
+  deviceModel?: string;
+  softwareEncoder?: string;
+  gps?: {
+    latitude: number;
+    longitude: number;
+    altitudeMeters?: number;
+    rawIso6709: string;
+    sourceAtom: string;
+  };
+  atomsFound: string[];
+  metadataTags: Array<{tag: string; value: string}>;
+  notes: string[];
+}
+
+export interface VisualGeoFeatureSignature {
+  objectType: string;
+  primaryColors: string[];
+  secondaryColors: string[];
+  architectureAndMaterials: string[];
+  terrainAndSky: string;
+  lightingAndTimeHint: string;
+  microTextAndNumbers: string[];
+  visibleHandlesOrWatermarks: string[];
+  candidateRegionHint?: string;
+  ocrTranscript?: string;
+  searchQueries: string[];
+}
+
+export interface VisualGeoCandidate {
+  id: string;
+  name: string;
+  cityOrRegion?: string;
+  country?: string;
+  confidence: 'high' | 'medium' | 'low';
+  reasoning: string;
+  matchingClues: string[];
+  referenceUrl?: string;
+  lat?: number;
+  lng?: number;
+  resolvedAddress?: string;
+}
+
+export interface VisualGeoCitation {
+  title: string;
+  url: string;
+  source: string;
+}
+
+export interface VisualGeoAnalysisResult {
+  mode: 'full' | 'micro_ocr';
+  analyzedAt: string;
+  signature: VisualGeoFeatureSignature;
+  candidates: VisualGeoCandidate[];
+  citations: VisualGeoCitation[];
+  queriesExecuted: string[];
+  groundingSummary?: string;
+  warnings: string[];
+}
+
+export interface MapFocusRequest {
+  lat: number;
+  lng: number;
+  zoom: number;
+  tileMode?: 'osm' | 'satellite' | 'dark' | 'topo';
+  markerId?: string;
+  nonce: number;
+}
+
+export type WorkspaceRole = 'admin' | 'analyst' | 'viewer';
+
+export interface AuditLogEntry {
+  id: string;
+  timestamp: string;
+  actor: string;
+  role: WorkspaceRole;
+  action: string;
+  targetSummary: string;
+  outcome: 'success' | 'denied' | 'error' | 'rate_limited';
+  ipPrefix: string;
+  prevHash: string;
+  entryHash: string;
+}
+
+export interface WorkspaceMemberSummary {
+  handle: string;
+  role: WorkspaceRole;
+  createdAt: string;
+  policyAcceptedAt?: string;
+  activeSessions: number;
+}
+
+export interface UsageSummary {
+  scope: 'workspace' | 'account';
+  counters: {
+    investigations: number;
+    visualGeo: number;
+    videoMetadata: number;
+    fileAnalysis: number;
+    ipLookups: number;
+    headerTraces: number;
+    faceSearches: number;
+    threatIntel: number;
+    rateLimited: number;
+    errors: number;
+    lastActivityAt?: string;
+  };
+  quotas: {
+    globalPerMinute: number;
+    authPerMinute: number;
+    aiPerMinute: number;
+    aiPerHour: number;
+    aiUsedThisMinute: number;
+    aiUsedThisHour: number;
+  };
+  persistenceMode: 'cloud_firestore' | 'ephemeral_memory';
+  commercialConfig: {
+    customGeocoderConfigured: boolean;
+    customTileServerConfigured: boolean;
+    sessionSecretConfigured: boolean;
+    allowedOriginsConfigured: boolean;
+    abuseChKeyConfigured: boolean;
+  };
+  measuredAt: string;
+}
+
 
 
 

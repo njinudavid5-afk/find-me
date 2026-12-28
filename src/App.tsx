@@ -51,7 +51,11 @@ import type {LabHelperTab} from './components/LabView';
 import {OpenGeoMapView} from './components/OpenGeoMapView';
 import {OpenSourceMap, type OpenSourceMapMarker} from './components/OpenSourceMap';
 import {ProfilerView} from './components/ProfilerView';
+import {CommandPalette} from './components/CommandPalette';
+import {TeamWorkspaceView} from './components/TeamWorkspaceView';
 import {ThreatIntelView} from './components/ThreatIntelView';
+import {TrustCenterView} from './components/TrustCenterView';
+import type {UnifiedMapMarker} from './components/UnifiedGeospatialMap';
 import {detectTargetTypeClient} from './data/osintFramework';
 import type {
   CustomGraphLink,
@@ -64,11 +68,13 @@ import type {
   HeaderTraceResponse,
   IntelligenceDossier,
   InvestigationResult,
+  MapFocusRequest,
   MyIpTelemetry,
   PinnedObservable,
   ProfilerCategory,
   SearchTargetHints,
   TargetType,
+  WorkspaceRole,
   WorkspaceView,
 } from './types/osint';
 import {
@@ -94,8 +100,11 @@ const STORAGE_KEY_THEME = 'findme_osint_theme_v1';
 interface BurnerAuthSession {
   handle: string;
   token: string;
+  role?: WorkspaceRole;
   transportKeyBase64: string;
   passphrase: string;
+  authMethod?: 'burner' | 'google_sso';
+  email?: string;
 }
 
 type UploadedEvidenceItem = FileAnalysisResult & {
@@ -262,7 +271,45 @@ export default function App() {
   const [activeCategory, setActiveCategory] = useState<ProfilerCategory>('overview');
   const [toolsSection, setToolsSection] = useState<'directory' | 'helpers'>('directory');
   const [helperTab, setHelperTab] = useState<LabHelperTab>('ipcheck');
+  const [visualGeoMarkers, setVisualGeoMarkers] = useState<UnifiedMapMarker[]>([]);
+  const [mapFocusRequest, setMapFocusRequest] = useState<MapFocusRequest | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((open) => !open);
+      } else if (e.key === 'Escape') {
+        setPaletteOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const handleSendVisualGeoToMap = useCallback(
+    (markers: UnifiedMapMarker[], focus?: MapFocusRequest) => {
+      setVisualGeoMarkers((prev) => {
+        const byId = new Map<string, UnifiedMapMarker>();
+        for (const existing of prev) byId.set(existing.id, existing);
+        for (const incoming of markers) byId.set(incoming.id, incoming);
+        return Array.from(byId.values()).slice(-40);
+      });
+      if (focus) {
+        setMapFocusRequest(focus);
+      }
+      setActiveView('open_map');
+    },
+    []
+  );
+
+  const handleOpenVisualGeo = useCallback(() => {
+    setToolsSection('helpers');
+    setHelperTab('visual_geo');
+    setActiveView('framework');
+  }, []);
 
   const [targetInput, setTargetInput] = useState('');
   const [selectedType, setSelectedType] = useState<'auto' | TargetType>('auto');
@@ -1330,7 +1377,7 @@ export default function App() {
           </a>
         </div>
 
-        <nav className="hidden md:flex items-center gap-5 text-sm font-medium">
+        <nav className="hidden md:flex items-center gap-4 text-sm font-medium overflow-x-auto">
           {(
             [
               ['profiler', 'Entity Dossier'],
@@ -1342,6 +1389,8 @@ export default function App() {
               ['framework', 'OSINT Lab'],
               ['digital_rescue', 'Digital Rescue & Sentinel'],
               ['open_map', 'OpenMap & IP Geo'],
+              ['team_workspace', 'Team Cases'],
+              ['trust_center', 'Trust & Compliance'],
             ] as const
           ).map(([id, label]) => (
             <button
@@ -1358,10 +1407,23 @@ export default function App() {
           ))}
         </nav>
 
-        <div className="flex items-center gap-3 shrink-0">
-          <span className="hidden lg:inline-flex items-center gap-1.5 text-xs font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
+        <div className="flex items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setPaletteOpen(true)}
+            title="Quick jump & search (Cmd/Ctrl + K)"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+          >
+            <Search className="w-3.5 h-3.5" />
+            <span className="hidden xl:inline">Jump</span>
+            <span className="hidden xl:inline font-mono text-[10px] text-slate-400">⌘K</span>
+          </button>
+          <span className="hidden xl:inline-flex items-center gap-1.5 text-xs font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
             <Lock className="w-3.5 h-3.5 text-emerald-500" />
-            <span>{authSession.handle}</span>
+            <span>
+              {authSession.handle}
+              {authSession.role ? ` (${authSession.role})` : ''}
+            </span>
           </span>
           <button
             onClick={handleDownloadHtmlReport}
@@ -1498,6 +1560,8 @@ export default function App() {
                 ['framework', 'Lab'],
                 ['digital_rescue', 'Rescue'],
                 ['open_map', 'OpenMap'],
+                ['team_workspace', 'Team'],
+                ['trust_center', 'Trust'],
               ] as const
             ).map(([id, label]) => (
               <button
@@ -2400,6 +2464,9 @@ export default function App() {
               onMyIpTelemetry={setMyIpTelemetry}
               onInvestigationCaptured={handleLabInvestigationCaptured}
               onHeaderTraceCaptured={handleHeaderTraceCaptured}
+              onPinObservable={handlePinObservable}
+              pinnedValues={pinnedValues}
+              onSendToOpenMap={handleSendVisualGeoToMap}
               authSession={authSession}
             />
           )}
@@ -2419,7 +2486,21 @@ export default function App() {
               loadingMyIp={loadingMyIp}
               onRefreshMyIp={handleCheckMyIp}
               onPivotTarget={runInvestigation}
+              extraMarkers={visualGeoMarkers}
+              focusRequest={mapFocusRequest}
+              onOpenVisualGeo={handleOpenVisualGeo}
             />
+          )}
+
+          {activeView === 'team_workspace' && (
+            <TeamWorkspaceView
+              onPivotTarget={runInvestigation}
+              activeTarget={result?.target ?? targetInput}
+            />
+          )}
+
+          {activeView === 'trust_center' && (
+            <TrustCenterView authSession={authSession} />
           )}
 
           {activeView === 'dossiers' && (
@@ -2457,10 +2538,25 @@ export default function App() {
               authHandle={authSession.handle}
               onRecordRevision={recordRevision}
               onImportOpencore={handleImportOpencore}
+              onPinObservable={handlePinObservable}
             />
           )}
         </main>
       </div>
+
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        onNavigate={setActiveView}
+        onInvestigate={(target) => {
+          setTargetInput(target);
+          setActiveView('profiler');
+          void runInvestigation(target);
+        }}
+        onDownloadReport={handleDownloadHtmlReport}
+        isDark={isDark}
+        onToggleTheme={() => setIsDark((prev) => !prev)}
+      />
 
       {/* Permission Modal to Terminate All Records After Downloading Report */}
       {showTerminateModal && (

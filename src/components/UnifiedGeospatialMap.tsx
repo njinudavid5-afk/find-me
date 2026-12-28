@@ -67,34 +67,57 @@ export interface UnifiedGeospatialMapProps {
   externalGpsActive?: boolean;
   onGpsActiveChange?: (active: boolean) => void;
   pinnedValues?: Set<string>;
+  defaultTileMode?: TileLayerMode;
+  focusRequest?: {
+    lat: number;
+    lng: number;
+    zoom: number;
+    tileMode?: TileLayerMode;
+    markerId?: string;
+    nonce: number;
+  } | null;
+  compact?: boolean;
 }
 
 type TileLayerMode = 'osm' | 'satellite' | 'dark' | 'topo';
 
+const SATELLITE_LABELS_URL =
+  'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}';
+
 const TILE_CONFIG: Record<
   TileLayerMode,
-  {name: string; url: string; attribution: string; maxZoom: number; className?: string}
+  {
+    name: string;
+    url: string;
+    attribution: string;
+    maxZoom: number;
+    maxNativeZoom: number;
+    className?: string;
+  }
 > = {
   osm: {
     name: 'OpenStreetMap (Free / Open-Source)',
     url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
     attribution:
       '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> contributors (ODbL)',
-    maxZoom: 19,
+    maxZoom: 20,
+    maxNativeZoom: 19,
   },
   satellite: {
     name: 'Satellite (Esri World Imagery)',
     url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
     attribution:
       'Tiles &copy; Esri &mdash; Source: Esri, Maxar, Earthstar Geographics, USDA, USGS, and the GIS User Community',
-    maxZoom: 18,
+    maxZoom: 20,
+    maxNativeZoom: 18,
   },
   dark: {
     name: 'OSM Dark (OpenStreetMap)',
     url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
     attribution:
       '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> contributors (ODbL)',
-    maxZoom: 19,
+    maxZoom: 20,
+    maxNativeZoom: 19,
     className: 'findme-dark-osm-tiles',
   },
   topo: {
@@ -102,7 +125,8 @@ const TILE_CONFIG: Record<
     url: 'https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',
     attribution:
       'Map data: &copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a>, SRTM | Style: &copy; <a href="https://opentopomap.org" target="_blank" rel="noopener noreferrer">OpenTopoMap</a> (CC-BY-SA)',
-    maxZoom: 17,
+    maxZoom: 19,
+    maxNativeZoom: 17,
   },
 };
 
@@ -194,6 +218,13 @@ const SOURCE_META: Record<
     text: '#f5f3ff',
     glyph: 'SAT',
   },
+  visual_geo: {
+    label: 'Visual Geo Match',
+    bg: '#0f766e',
+    border: '#2dd4bf',
+    text: '#f0fdfa',
+    glyph: 'GEO',
+  },
 };
 
 function escapeHtml(raw: unknown): string {
@@ -249,17 +280,29 @@ export const UnifiedGeospatialMap: React.FC<UnifiedGeospatialMapProps> = ({
   onLiveGpsChange,
   externalGpsActive,
   onGpsActiveChange,
+  defaultTileMode,
+  focusRequest,
+  compact = false,
 }) => {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const leafletMapRef = useRef<L.Map | null>(null);
   const markerLayersRef = useRef<L.LayerGroup | null>(null);
+  const markerByIdRef = useRef<Map<string, L.Marker>>(new Map());
   const trailLayersRef = useRef<L.LayerGroup | null>(null);
   const currentTileLayerRef = useRef<L.TileLayer | null>(null);
+  const labelsTileLayerRef = useRef<L.TileLayer | null>(null);
+  const tileErrorCountRef = useRef(0);
+  const lastCenterKeyRef = useRef<string | null>(null);
+  const lastFocusNonceRef = useRef<number | null>(null);
   const hasCenteredLiveGpsRef = useRef(false);
   const onLiveGpsChangeRef = useRef(onLiveGpsChange);
   onLiveGpsChangeRef.current = onLiveGpsChange;
+  const allowAutoGps = showLiveGpsController || externalGpsActive !== undefined;
 
-  const [activeTileMode, setActiveTileMode] = useState<TileLayerMode>(isDark ? 'dark' : 'osm');
+  const [activeTileMode, setActiveTileMode] = useState<TileLayerMode>(
+    defaultTileMode ?? (isDark ? 'dark' : 'osm')
+  );
+  const [showSatelliteLabels, setShowSatelliteLabels] = useState(true);
   const [selectedMarker, setSelectedMarker] = useState<UnifiedMapMarker | null>(null);
   const [searchFilter, setSearchFilter] = useState('');
   const [copiedCoords, setCopiedCoords] = useState(false);
@@ -267,13 +310,14 @@ export const UnifiedGeospatialMap: React.FC<UnifiedGeospatialMapProps> = ({
   const [manualCoordsInput, setManualCoordsInput] = useState('');
   const [manualCoordsError, setManualCoordsError] = useState<string | null>(null);
 
-  // Layer visibility toggles covering Authorized IP Geolocation + All Public Environment Layers
+  // Layer visibility toggles covering Authorized IP Geolocation + Visual Geo + All Public Environment Layers
   const [layerVisibility, setLayerVisibility] = useState<Record<GeoSourceKind, boolean>>({
     ip_approximate: true,
     device_gps: true,
     user_share: true,
     social_import: true,
     exif_metadata: true,
+    visual_geo: true,
     earthquake_usgs: true,
     hazard_eonet: true,
     weather_noaa: true,
@@ -317,6 +361,7 @@ export const UnifiedGeospatialMap: React.FC<UnifiedGeospatialMapProps> = ({
   }, [gpsActive]);
 
   useEffect(() => {
+    if (!allowAutoGps) return;
     if ('permissions' in navigator && navigator.permissions.query) {
       navigator.permissions
         .query({name: 'geolocation'})
@@ -340,7 +385,7 @@ export const UnifiedGeospatialMap: React.FC<UnifiedGeospatialMapProps> = ({
           // non-fatal
         });
     }
-  }, []);
+  }, [allowAutoGps]);
 
   // SSE Live Event Ingestion Stream
   useEffect(() => {
@@ -572,12 +617,18 @@ export const UnifiedGeospatialMap: React.FC<UnifiedGeospatialMapProps> = ({
       (combinedMarkers[0] ? [combinedMarkers[0].lat, combinedMarkers[0].lng] : [20.0, 0.0]);
     const initialZoom = center || combinedMarkers[0] ? zoom : 2;
 
-    const map = L.map(mapContainerRef.current, {
+    const containerEl = mapContainerRef.current;
+    const map = L.map(containerEl, {
       center: initialCenter,
       zoom: initialZoom,
+      maxZoom: 20,
       zoomControl: false,
       attributionControl: false,
     });
+
+    if (center && Number.isFinite(center[0]) && Number.isFinite(center[1])) {
+      lastCenterKeyRef.current = `${center[0].toFixed(5)},${center[1].toFixed(5)},${zoom}`;
+    }
 
     L.control
       .attribution({
@@ -588,60 +639,128 @@ export const UnifiedGeospatialMap: React.FC<UnifiedGeospatialMapProps> = ({
 
     L.control.zoom({position: 'topright'}).addTo(map);
 
-    const tileConf = TILE_CONFIG[activeTileMode];
-    const tiles = L.tileLayer(tileConf.url, {
-      maxZoom: tileConf.maxZoom,
-      attribution: tileConf.attribution,
-      ...(tileConf.className ? {className: tileConf.className} : {}),
-    });
-    tiles.on('tileerror', () => {
-      setTileLoadError(`Some map tiles could not be fetched from ${tileConf.name}.`);
-    });
-    tiles.addTo(map);
-
-    currentTileLayerRef.current = tiles;
     markerLayersRef.current = L.layerGroup().addTo(map);
     trailLayersRef.current = L.layerGroup().addTo(map);
     leafletMapRef.current = map;
 
+    // Ensure Leaflet recomputes tile bounds after tab switches / container resizes
+    const invalidateTimer = window.setTimeout(() => {
+      map.invalidateSize({animate: false});
+    }, 120);
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            map.invalidateSize({animate: false});
+          })
+        : null;
+    resizeObserver?.observe(containerEl);
+
     return () => {
+      window.clearTimeout(invalidateTimer);
+      resizeObserver?.disconnect();
       map.remove();
       leafletMapRef.current = null;
+      currentTileLayerRef.current = null;
+      labelsTileLayerRef.current = null;
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Switch Base Tile Layer
+  // Switch Base Tile Layer (+ optional Esri Hybrid Labels overlay on Satellite mode)
   useEffect(() => {
     const map = leafletMapRef.current;
     if (!map) return;
 
     if (currentTileLayerRef.current) {
       map.removeLayer(currentTileLayerRef.current);
+      currentTileLayerRef.current = null;
     }
+    if (labelsTileLayerRef.current) {
+      map.removeLayer(labelsTileLayerRef.current);
+      labelsTileLayerRef.current = null;
+    }
+
+    tileErrorCountRef.current = 0;
     setTileLoadError(null);
     const tileConf = TILE_CONFIG[activeTileMode];
     const tiles = L.tileLayer(tileConf.url, {
       maxZoom: tileConf.maxZoom,
+      maxNativeZoom: tileConf.maxNativeZoom,
       attribution: tileConf.attribution,
+      crossOrigin: true,
       ...(tileConf.className ? {className: tileConf.className} : {}),
     });
+    tiles.on('tileload', () => {
+      tileErrorCountRef.current = 0;
+      setTileLoadError(null);
+    });
     tiles.on('tileerror', () => {
-      setTileLoadError(`Some tiles could not be fetched from ${tileConf.name}.`);
+      tileErrorCountRef.current += 1;
+      if (tileErrorCountRef.current >= 3) {
+        setTileLoadError(`Some map tiles could not be loaded from ${tileConf.name}.`);
+      }
     });
     tiles.addTo(map);
+    tiles.bringToBack();
     currentTileLayerRef.current = tiles;
-  }, [activeTileMode]);
 
-  // Keep map centered smoothly when center/zoom props update (e.g. live GPS lock or new sector)
+    if (activeTileMode === 'satellite' && showSatelliteLabels) {
+      const labels = L.tileLayer(SATELLITE_LABELS_URL, {
+        maxZoom: 20,
+        maxNativeZoom: 18,
+        opacity: 0.9,
+        crossOrigin: true,
+      });
+      labels.addTo(map);
+      labelsTileLayerRef.current = labels;
+    }
+  }, [activeTileMode, showSatelliteLabels]);
+
+  // Center map ONLY when sector coordinates genuinely change (prevents snap-back while user pans)
   const centerLat = center?.[0];
   const centerLng = center?.[1];
   useEffect(() => {
     const map = leafletMapRef.current;
     if (!map) return;
-    if (typeof centerLat === 'number' && typeof centerLng === 'number' && Number.isFinite(centerLat) && Number.isFinite(centerLng)) {
-      map.setView([centerLat, centerLng], zoom, {animate: true});
+    if (
+      typeof centerLat === 'number' &&
+      typeof centerLng === 'number' &&
+      Number.isFinite(centerLat) &&
+      Number.isFinite(centerLng)
+    ) {
+      const nextKey = `${centerLat.toFixed(5)},${centerLng.toFixed(5)},${zoom}`;
+      if (lastCenterKeyRef.current !== nextKey) {
+        lastCenterKeyRef.current = nextKey;
+        map.setView([centerLat, centerLng], zoom, {animate: true});
+      }
     }
   }, [centerLat, centerLng, zoom]);
+
+  // Handle explicit focus requests (e.g. "Verify on Satellite Map" at zoom 18)
+  useEffect(() => {
+    if (!focusRequest) return;
+    if (lastFocusNonceRef.current === focusRequest.nonce) return;
+    lastFocusNonceRef.current = focusRequest.nonce;
+
+    if (focusRequest.tileMode) {
+      setActiveTileMode(focusRequest.tileMode);
+    }
+
+    const map = leafletMapRef.current;
+    if (map && Number.isFinite(focusRequest.lat) && Number.isFinite(focusRequest.lng)) {
+      lastCenterKeyRef.current = `${focusRequest.lat.toFixed(5)},${focusRequest.lng.toFixed(5)},${focusRequest.zoom}`;
+      map.invalidateSize({animate: false});
+      map.setView([focusRequest.lat, focusRequest.lng], focusRequest.zoom, {animate: true});
+
+      if (focusRequest.markerId) {
+        const targetLeaf = markerByIdRef.current.get(focusRequest.markerId);
+        if (targetLeaf) {
+          window.setTimeout(() => targetLeaf.openPopup(), 250);
+        }
+        const matchObj = combinedMarkers.find((m) => m.id === focusRequest.markerId);
+        if (matchObj) setSelectedMarker(matchObj);
+      }
+    }
+  }, [focusRequest, combinedMarkers]);
 
   // Render Distinct Sanitized Leaflet Markers & Information Popups
   useEffect(() => {
@@ -652,6 +771,7 @@ export const UnifiedGeospatialMap: React.FC<UnifiedGeospatialMapProps> = ({
 
     markerGroup.clearLayers();
     trailGroup.clearLayers();
+    markerByIdRef.current.clear();
 
     if (combinedMarkers.length === 0) return;
 
@@ -663,6 +783,7 @@ export const UnifiedGeospatialMap: React.FC<UnifiedGeospatialMapProps> = ({
       'ip_approximate',
       'social_import',
       'exif_metadata',
+      'visual_geo',
     ]);
 
     for (const marker of combinedMarkers) {
@@ -698,32 +819,45 @@ export const UnifiedGeospatialMap: React.FC<UnifiedGeospatialMapProps> = ({
         locRole === 'hosting_server' || locRole === 'social_platform_cdn';
       const infoUrl = sanitizeHttpUrl(marker.metadata?.url ?? marker.metadata?.profile_url);
 
+      const osmRefUrl = `https://www.openstreetmap.org/?mlat=${encodeURIComponent(
+        String(marker.lat)
+      )}&mlon=${encodeURIComponent(String(marker.lng))}#map=18/${encodeURIComponent(
+        String(marker.lat)
+      )}/${encodeURIComponent(String(marker.lng))}`;
+      const earthRefUrl = `https://earth.google.com/web/@${marker.lat.toFixed(6)},${marker.lng.toFixed(
+        6
+      )},40a,350d,35y,0h,45t,0r`;
+      const streetViewUrl = `https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${marker.lat.toFixed(
+        6
+      )},${marker.lng.toFixed(6)}`;
+
       const glyphShape =
         marker.source === 'ip_approximate'
-          ? 'rounded-lg rotate-0'
+          ? 'rounded-lg'
           : marker.source === 'earthquake_usgs' || marker.source === 'hazard_eonet'
             ? 'rounded-md'
             : 'rounded-full';
 
+      // No CSS translate offset here: Leaflet already centers the [32,28] box on latlng via iconAnchor [16,14]
       const iconHtml = `
-        <div class="relative flex items-center justify-center cursor-pointer transform -translate-x-1/2 -translate-y-1/2 group">
+        <div class="relative w-8 h-7 flex items-center justify-center cursor-pointer group">
           ${
             isLiveGps
-              ? `<div class="absolute w-9 h-9 rounded-full animate-ping opacity-60" style="background-color: ${meta.border}"></div>`
+              ? `<div class="absolute w-10 h-10 rounded-full animate-ping opacity-50 pointer-events-none" style="background-color: ${meta.border}"></div>`
               : ''
           }
           <div class="relative min-w-[28px] h-7 px-1.5 ${glyphShape} flex items-center justify-center shadow-lg border-2 transition-transform duration-150 group-hover:scale-110"
                style="background-color: ${meta.bg}; border-color: ${meta.border}; color: ${meta.text};">
             <span class="text-[9px] font-mono font-bold tracking-tight">${escapeHtml(meta.glyph)}</span>
           </div>
-          <div class="absolute -bottom-5 px-1.5 py-0.5 rounded text-[9px] font-mono font-semibold whitespace-nowrap shadow-md pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity bg-slate-900 text-white z-50">
+          <div class="absolute -bottom-6 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded text-[9px] font-mono font-semibold whitespace-nowrap shadow-md pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity bg-slate-900 text-white z-50">
             ${safeTitle}
           </div>
         </div>
       `;
 
       const popupHtml = `
-        <div style="min-width:230px;max-width:300px;font-family:ui-sans-serif,system-ui,sans-serif;font-size:12px;line-height:1.45;color:#0f172a;">
+        <div style="min-width:240px;max-width:300px;font-family:ui-sans-serif,system-ui,sans-serif;font-size:12px;line-height:1.45;color:#0f172a;">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
             <span style="display:inline-block;padding:1px 6px;border-radius:4px;background:${meta.bg};color:#fff;font-size:10px;font-weight:700;letter-spacing:0.03em;text-transform:uppercase;">
               ${safeLayerLabel}
@@ -751,8 +885,13 @@ export const UnifiedGeospatialMap: React.FC<UnifiedGeospatialMapProps> = ({
             ${hostVal ? `<div><strong>Host:</strong> <span style="font-family:ui-monospace,monospace;">${hostVal}</span></div>` : ''}
             ${ispVal ? `<div><strong>Network / ISP:</strong> ${ispVal}</div>` : ''}
             <div><strong>Last Update:</strong> <span style="font-family:ui-monospace,monospace;">${safeTimestamp}</span></div>
-            <div><strong>Source Attribution:</strong> ${safeProvider}</div>
-            ${infoUrl ? `<div style="margin-top:4px;"><a href="${escapeHtml(infoUrl)}" target="_blank" rel="noopener noreferrer" style="color:#2563eb;font-weight:600;text-decoration:underline;">Open Public Source Reference &rarr;</a></div>` : ''}
+            <div><strong>Source:</strong> ${safeProvider}</div>
+            <div style="margin-top:5px;padding-top:5px;border-top:1px solid #e2e8f0;display:flex;flex-wrap:wrap;gap:8px;font-size:10.5px;font-weight:600;">
+              <a href="${escapeHtml(osmRefUrl)}" target="_blank" rel="noopener noreferrer" style="color:#2563eb;text-decoration:underline;">OSM</a>
+              <a href="${escapeHtml(earthRefUrl)}" target="_blank" rel="noopener noreferrer" style="color:#0f766e;text-decoration:underline;">Google Earth</a>
+              <a href="${escapeHtml(streetViewUrl)}" target="_blank" rel="noopener noreferrer" style="color:#4f46e5;text-decoration:underline;">Street View</a>
+              ${infoUrl ? `<a href="${escapeHtml(infoUrl)}" target="_blank" rel="noopener noreferrer" style="color:#334155;text-decoration:underline;">Source &rarr;</a>` : ''}
+            </div>
           </div>
         </div>
       `;
@@ -762,6 +901,7 @@ export const UnifiedGeospatialMap: React.FC<UnifiedGeospatialMapProps> = ({
         html: iconHtml,
         iconSize: [32, 28],
         iconAnchor: [16, 14],
+        popupAnchor: [0, -14],
       });
 
       const leafMarker = L.marker([marker.lat, marker.lng], {icon: customIcon});
@@ -772,6 +912,7 @@ export const UnifiedGeospatialMap: React.FC<UnifiedGeospatialMapProps> = ({
       });
 
       markerGroup.addLayer(leafMarker);
+      markerByIdRef.current.set(marker.id, leafMarker);
 
       if (marker.historyTrail && marker.historyTrail.length > 1) {
         const polyline = L.polyline(marker.historyTrail, {
@@ -840,6 +981,7 @@ export const UnifiedGeospatialMap: React.FC<UnifiedGeospatialMapProps> = ({
     {kind: 'user_share', label: 'Shared GPS', Icon: Users},
     {kind: 'social_import', label: 'Social Location', Icon: Globe},
     {kind: 'exif_metadata', label: 'EXIF GPS', Icon: MapPin},
+    {kind: 'visual_geo', label: 'Visual Geo', Icon: Search},
     {kind: 'earthquake_usgs', label: 'Earthquakes (USGS)', Icon: Radio},
     {kind: 'hazard_eonet', label: 'Hazards (NASA)', Icon: AlertCircle},
     {kind: 'weather_noaa', label: 'Weather Alerts (NOAA)', Icon: ShieldAlert},
@@ -899,36 +1041,53 @@ export const UnifiedGeospatialMap: React.FC<UnifiedGeospatialMapProps> = ({
             ))}
           </div>
 
-          <button
-            type="button"
-            onClick={() => {
-              setSelectedMarker(null);
-              if (gpsActive && localGpsCoords && leafletMapRef.current) {
-                leafletMapRef.current.setView([localGpsCoords.lat, localGpsCoords.lng], 14, {
-                  animate: true,
-                });
-              } else {
-                hasCenteredLiveGpsRef.current = false;
-                setGpsConsent(true);
-                setGpsActive(true);
-              }
-            }}
-            title="Lock & Center on My Live Device GPS"
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold transition-colors whitespace-nowrap ${
-              gpsActive && localGpsCoords
-                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                : 'border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-300 hover:bg-blue-500/20'
-            }`}
-          >
-            <Wifi className="w-3.5 h-3.5" />
-            <span>{gpsActive && localGpsCoords ? 'Live GPS Active' : 'Locate Me (GPS)'}</span>
-          </button>
+          {activeTileMode === 'satellite' && (
+            <button
+              type="button"
+              onClick={() => setShowSatelliteLabels((v) => !v)}
+              className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                showSatelliteLabels
+                  ? 'border-teal-500/40 bg-teal-500/10 text-teal-700 dark:text-teal-300'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+              title="Toggle place and boundary labels over Satellite imagery"
+            >
+              Labels {showSatelliteLabels ? 'On' : 'Off'}
+            </button>
+          )}
+
+          {allowAutoGps && (
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedMarker(null);
+                if (gpsActive && localGpsCoords && leafletMapRef.current) {
+                  leafletMapRef.current.setView([localGpsCoords.lat, localGpsCoords.lng], 15, {
+                    animate: true,
+                  });
+                } else {
+                  hasCenteredLiveGpsRef.current = false;
+                  setGpsConsent(true);
+                  setGpsActive(true);
+                }
+              }}
+              title="Lock & Center on My Live Device GPS"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                gpsActive && localGpsCoords
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  : 'border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-300 hover:bg-blue-500/20'
+              }`}
+            >
+              <Wifi className="w-3.5 h-3.5" />
+              <span>{gpsActive && localGpsCoords ? 'Live GPS Active' : 'Locate Me (GPS)'}</span>
+            </button>
+          )}
 
           <button
             type="button"
             onClick={handleRecenter}
             title="Recenter Map Bounds"
-            className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+            className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
           >
             <Crosshair className="w-4 h-4" />
           </button>
@@ -936,6 +1095,7 @@ export const UnifiedGeospatialMap: React.FC<UnifiedGeospatialMapProps> = ({
       </div>
 
       {/* Layer Visibility Controls & Coordinate Jump */}
+      {!compact && (
       <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800/80 bg-slate-50/80 dark:bg-slate-950/40 flex flex-col gap-2 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -1059,9 +1219,10 @@ export const UnifiedGeospatialMap: React.FC<UnifiedGeospatialMapProps> = ({
           </div>
         </div>
       </div>
+      )}
 
       {/* Main Open-Source Map Container */}
-      <div className="relative w-full">
+      <div className="relative w-full isolate">
         <div ref={mapContainerRef} className={`w-full ${heightClass} z-0`} />
 
         {tileLoadError && (
@@ -1133,14 +1294,36 @@ export const UnifiedGeospatialMap: React.FC<UnifiedGeospatialMapProps> = ({
                 <a
                   href={`https://www.openstreetmap.org/?mlat=${encodeURIComponent(
                     String(activeFocus.lat)
-                  )}&mlon=${encodeURIComponent(String(activeFocus.lng))}#map=15/${encodeURIComponent(
+                  )}&mlon=${encodeURIComponent(String(activeFocus.lng))}#map=18/${encodeURIComponent(
                     String(activeFocus.lat)
                   )}/${encodeURIComponent(String(activeFocus.lng))}`}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-blue-600 dark:text-blue-400 font-semibold hover:underline"
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-blue-600 dark:text-blue-400 font-semibold hover:underline"
                 >
-                  <span>OSM Link</span>
+                  <span>OSM</span>
+                  <ArrowUpRight className="w-3 h-3" />
+                </a>
+                <a
+                  href={`https://earth.google.com/web/@${activeFocus.lat.toFixed(6)},${activeFocus.lng.toFixed(
+                    6
+                  )},40a,350d,35y,0h,45t,0r`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-teal-700 dark:text-teal-400 font-semibold hover:underline"
+                >
+                  <span>Earth</span>
+                  <ArrowUpRight className="w-3 h-3" />
+                </a>
+                <a
+                  href={`https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${activeFocus.lat.toFixed(
+                    6
+                  )},${activeFocus.lng.toFixed(6)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-indigo-600 dark:text-indigo-400 font-semibold hover:underline"
+                >
+                  <span>Street</span>
                   <ArrowUpRight className="w-3 h-3" />
                 </a>
               </div>

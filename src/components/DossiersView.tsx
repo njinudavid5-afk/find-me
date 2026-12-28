@@ -15,6 +15,8 @@ import {
   Unlock,
   Upload,
 } from 'lucide-react';
+import {CloudDossierSyncBar} from './CloudSyncBar';
+import {BatchIocTriagePanel} from './BatchIocTriagePanel';
 import type {
   CustomGraphLink,
   IntelligenceDossier,
@@ -54,6 +56,7 @@ interface DossiersViewProps {
   authHandle?: string;
   onRecordRevision?: (action: string, summary: string) => void;
   onImportOpencore?: (parsed: ParsedOpencoreImport) => void;
+  onPinObservable?: (obs: Omit<PinnedObservable, 'id' | 'addedAt'>) => void;
 }
 
 interface LockedCaseBundle {
@@ -88,6 +91,7 @@ export const DossiersView: React.FC<DossiersViewProps> = ({
   authHandle = 'analyst',
   onRecordRevision,
   onImportOpencore,
+  onPinObservable,
 }) => {
   const [newTitle, setNewTitle] = useState('');
   const [casePasscode, setCasePasscode] = useState('');
@@ -392,6 +396,25 @@ export const DossiersView: React.FC<DossiersViewProps> = ({
 
         {/* Access Controls & Opencore Export Bar */}
         <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-5 space-y-4">
+          <CloudDossierSyncBar
+            activeDossier={activeDossier}
+            onRestoreCloudDossier={(summary, observables) => {
+              onUpdateDossier({
+                title: summary.title,
+                tlp: summary.tlp,
+                primaryTarget: summary.primaryTarget,
+                primaryType: summary.primaryType,
+                summaryNotes: summary.summaryNotes,
+                observables,
+                integrityDigest: summary.integrityDigest,
+                updatedAt: summary.updatedAt,
+              });
+              onRecordRevision?.(
+                'CLOUD_RESTORED',
+                `Restored dossier "${summary.title}" (${observables.length} observables) from Cloud Firestore`
+              );
+            }}
+          />
           <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
             <div>
               <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
@@ -715,6 +738,12 @@ export const DossiersView: React.FC<DossiersViewProps> = ({
             </section>
           </>
         )}
+
+        <BatchIocTriagePanel
+          dossierTitle={activeDossier.title}
+          onPivot={onPivot}
+          onPinObservable={onPinObservable}
+        />
 
         {/* Append-Only Version & Custody Audit History */}
         <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 overflow-hidden">

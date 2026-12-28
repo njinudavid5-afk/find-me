@@ -40,3 +40,26 @@
   filter: invert(100%) hue-rotate(180deg) brightness(95%) contrast(92%);
 }
 
+.leaflet-container {
+  background-color: #e2e8f0;
+  font-family: var(--font-sans);
+}
+
+.dark .leaflet-container {
+  background-color: #0b1120;
+}
+
+.leaflet-control-attribution {
+  font-size: 9.5px !important;
+  background: rgba(255, 255, 255, 0.85) !important;
+  color: #334155 !important;
+}
+
+.dark .leaflet-control-attribution {
+  background: rgba(15, 23, 42, 0.82) !important;
+  color: #cbd5e1 !important;
+}
+
+.dark .leaflet-control-attribution a {
+  color: #60a5fa !important;
+}

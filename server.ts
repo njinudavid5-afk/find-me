@@ -1,11 +1,14 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
+import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {GoogleGenAI, ThinkingLevel, Type} from '@google/genai';
 import express, {type Request, type Response} from 'express';
+import {getApp, getApps, initializeApp as initializeAdminApp} from 'firebase-admin/app';
+import {getAuth as getAdminAuth} from 'firebase-admin/auth';
 import type {
   ActivitySnapshot,
   ActivityWatchTarget,
@@ -48,9 +51,28 @@ import type {
   MultiHopNode,
   TransactionIntel,
   UsernameLocationClue,
+  VideoContainerMetadata,
+  VisualGeoAnalysisResult,
+  VisualGeoCandidate,
+  VisualGeoCitation,
+  VisualGeoFeatureSignature,
   WaybackSummary,
   WebMentionItem,
+  WorkspaceMemberSummary,
+  WorkspaceRole,
 } from './src/types/osint.ts';
+import {parseVideoContainerMetadata} from './server/videoMeta.ts';
+import {
+  enforceAiCostQuota,
+  enforceAuthRateLimit,
+  getAuditLogsForActor,
+  getClientIpSafe,
+  getUsageSummaryForActor,
+  globalApiRateLimiter,
+  incrementUsageCounter,
+  recordAuditEvent,
+  securityHeadersMiddleware,
+} from './server/security.ts';
 import {
   buildChronosTimeline,
   buildExecutiveSubjectProfile,
@@ -3021,10 +3043,11 @@ async function geocodePlaceName(placeQuery: string): Promise<{
   if (clean.length < 2 || /^(unknown|none|n\/a|private|redacted|anywhere|earth|world|global|remote|internet)$/i.test(clean)) {
     return null;
   }
+  const nominatimBase = (process.env.NOMINATIM_URL?.trim() || 'https://nominatim.openstreetmap.org/search').replace(/\/+$/, '');
   const hits = await fetchJsonWithTimeout<
     Array<{lat?: string; lon?: string; display_name?: string}>
   >(
-    `https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&q=${encodeURIComponent(clean)}`
+    `${nominatimBase}?format=jsonv2&limit=1&q=${encodeURIComponent(clean)}`
   );
   const first = Array.isArray(hits) ? hits[0] : undefined;
   const lat = first?.lat ? Number(first.lat) : Number.NaN;
@@ -6676,6 +6699,8 @@ interface BurnerAccountRecord {
   handleDisplay: string;
   saltHex: string;
   passwordHashHex: string;
+  role: WorkspaceRole;
+  policyAcceptedAt?: string;
   createdAt: number;
 }
 
@@ -6683,6 +6708,7 @@ interface BurnerSessionRecord {
   sessionId: string;
   handleNormalized: string;
   handleDisplay: string;
+  role: WorkspaceRole;
   transportKey: Buffer;
   createdAt: number;
   expiresAt: number;
@@ -6737,6 +6763,7 @@ function verifyBearerToken(authHeader: string | undefined): BurnerSessionRecord 
 function createBurnerSession(account: BurnerAccountRecord): {
   token: string;
   handle: string;
+  role: WorkspaceRole;
   transportKeyBase64: string;
 } {
   const sessionId = crypto.randomBytes(18).toString('hex');
@@ -6746,6 +6773,7 @@ function createBurnerSession(account: BurnerAccountRecord): {
     sessionId,
     handleNormalized: account.handleNormalized,
     handleDisplay: account.handleDisplay,
+    role: account.role,
     transportKey,
     createdAt: now,
     expiresAt: now + SESSION_TTL_MS,
@@ -6753,6 +6781,7 @@ function createBurnerSession(account: BurnerAccountRecord): {
   return {
     token: signSessionId(sessionId),
     handle: account.handleDisplay,
+    role: account.role,
     transportKeyBase64: transportKey.toString('base64'),
   };
 }
@@ -6839,6 +6868,10 @@ function normalizeMimeType(fileName: string, rawMime: string): string {
   if (ext === '.webp') return 'image/webp';
   if (ext === '.gif') return 'image/gif';
   if (ext === '.pdf') return 'application/pdf';
+  if (ext === '.mp4' || ext === '.m4v') return 'video/mp4';
+  if (ext === '.mov') return 'video/quicktime';
+  if (ext === '.webm') return 'video/webm';
+  if (ext === '.mkv') return 'video/x-matroska';
   if (TEXT_FILE_EXTENSIONS.has(ext)) return 'text/plain';
   return 'application/octet-stream';
 }
@@ -7469,10 +7502,49 @@ async function analyzeUploadedFile(params: {
   const imageMeta = mimeType.startsWith('image/')
     ? extractImageMetadataServer(buffer, mimeType)
     : {exifTags: [], captureTimestamp: undefined};
+  const isVideo = mimeType.startsWith('video/');
+  const videoMeta = isVideo ? parseVideoContainerMetadata(buffer, fileName, mimeType) : null;
   const deviceClues: string[] = [];
   const locationClues: FileLocationClue[] = [];
   const landmarkClues: ImageLandmarkClue[] = [];
   const seenCoordKeys = new Set<string>();
+
+  if (videoMeta) {
+    if (videoMeta.deviceMake || videoMeta.deviceModel) {
+      deviceClues.push(
+        `Camera/Device: ${[videoMeta.deviceMake, videoMeta.deviceModel].filter(Boolean).join(' ')}`
+      );
+    }
+    if (videoMeta.softwareEncoder) {
+      deviceClues.push(`Encoder: ${videoMeta.softwareEncoder}`);
+    }
+    if (videoMeta.gps) {
+      locationClues.push({
+        label: `Embedded Video GPS (${videoMeta.gps.sourceAtom}): ${videoMeta.gps.latitude.toFixed(6)}, ${videoMeta.gps.longitude.toFixed(6)}`,
+        source: `Video Container Metadata (${fileName})`,
+        lat: videoMeta.gps.latitude,
+        lng: videoMeta.gps.longitude,
+        signalType: 'exif_geotag',
+        publishedAt: videoMeta.creationTimeUtc,
+      });
+    }
+    return {
+      fileName,
+      mimeType,
+      sizeBytes: buffer.length,
+      sha256,
+      summary:
+        videoMeta.gps
+          ? `Parsed video container (${videoMeta.majorBrand || videoMeta.containerFormat}) and extracted embedded GPS coordinates.`
+          : `Parsed video container (${videoMeta.majorBrand || videoMeta.containerFormat}). No embedded GPS atom found; open OSINT Lab > Video & Visual Geo to scrub frames and run ROI visual geolocation.`,
+      targets: deterministicTargets.slice(0, 20),
+      exifTags: videoMeta.metadataTags,
+      geotagStatus: videoMeta.gps ? 'gps_verified' : 'no_geotag',
+      captureTimestamp: videoMeta.creationTimeUtc,
+      deviceClues,
+      locationClues,
+    };
+  }
 
   if (!isVisionSupported) {
     const passiveDecoded = decodeEncryptedPayloadServer({fileName, buffer});
@@ -8030,6 +8102,9 @@ async function analyzeUploadedFile(params: {
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+  app.use(securityHeadersMiddleware);
+  app.use(globalApiRateLimiter);
 
   app.post(
     '/api/osint/analyze-file',
@@ -8037,6 +8112,12 @@ async function startServer() {
     async (req: Request, res: Response) => {
       const session = requireBurnerAuth(req, res);
       if (!session) return;
+      if (!enforceAiCostQuota(session.handleNormalized, res).allowed) {
+        recordAuditEvent({actor: session.handleDisplay, role: session.role, action: 'file.analyze', outcome: 'rate_limited', clientIp: getClientIpSafe(req)});
+        return;
+      }
+      incrementUsageCounter(session.handleNormalized, 'fileAnalysis');
+      recordAuditEvent({actor: session.handleDisplay, role: session.role, action: 'file.analyze', targetSummary: typeof req.body?.fileName === 'string' ? req.body.fileName : 'upload', outcome: 'success', clientIp: getClientIpSafe(req)});
 
       try {
         const fileName =
@@ -8062,6 +8143,410 @@ async function startServer() {
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Could not analyze uploaded file.';
         res.status(400).json({error: message});
+      }
+    }
+  );
+
+  app.post(
+    '/api/osint/video-metadata',
+    express.json({limit: '16mb'}),
+    async (req: Request, res: Response) => {
+      const session = requireBurnerAuth(req, res);
+      if (!session) return;
+      incrementUsageCounter(session.handleNormalized, 'videoMetadata');
+      recordAuditEvent({actor: session.handleDisplay, role: session.role, action: 'video.metadata', targetSummary: typeof req.body?.fileName === 'string' ? req.body.fileName : 'video', outcome: 'success', clientIp: getClientIpSafe(req)});
+
+      try {
+        const fileName =
+          typeof req.body?.fileName === 'string'
+            ? path.basename(req.body.fileName).slice(0, 180)
+            : 'video.mp4';
+        const rawMime = typeof req.body?.mimeType === 'string' ? req.body.mimeType : '';
+        const dataBase64 = typeof req.body?.dataBase64 === 'string' ? req.body.dataBase64 : '';
+        const reportedTotalSize =
+          typeof req.body?.totalSizeBytes === 'number' && Number.isFinite(req.body.totalSizeBytes)
+            ? req.body.totalSizeBytes
+            : undefined;
+
+        if (!dataBase64) {
+          res.status(400).json({error: 'No video bytes provided.'});
+          return;
+        }
+        const cleanedBase64 = dataBase64.replace(/^data:[^;]+;base64,/, '');
+        const buffer = Buffer.from(cleanedBase64, 'base64');
+        if (buffer.length < 12 || buffer.length > 12 * 1024 * 1024) {
+          res.status(400).json({error: 'Video payload slice must be between 12 bytes and 12 MB.'});
+          return;
+        }
+        const mimeType = normalizeMimeType(fileName, rawMime);
+        const meta: VideoContainerMetadata = parseVideoContainerMetadata(buffer, fileName, mimeType);
+        if (reportedTotalSize && reportedTotalSize > meta.sizeBytes) {
+          meta.sizeBytes = reportedTotalSize;
+          meta.notes.push(
+            `Parsed the leading ${(buffer.length / (1024 * 1024)).toFixed(1)} MB slice of a ${(reportedTotalSize / (1024 * 1024)).toFixed(1)} MB video.`
+          );
+        }
+        const sealed = sealPayloadAes256(meta, session.transportKey);
+        res.json({sealed});
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Failed to parse video container metadata.',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/osint/visual-geolocate',
+    express.json({limit: '15mb'}),
+    async (req: Request, res: Response) => {
+      const session = requireBurnerAuth(req, res);
+      if (!session) return;
+      if (!enforceAiCostQuota(session.handleNormalized, res).allowed) {
+        recordAuditEvent({actor: session.handleDisplay, role: session.role, action: 'visual.geolocate', outcome: 'rate_limited', clientIp: getClientIpSafe(req)});
+        return;
+      }
+      incrementUsageCounter(session.handleNormalized, 'visualGeo');
+      recordAuditEvent({actor: session.handleDisplay, role: session.role, action: 'visual.geolocate', targetSummary: req.body?.mode === 'micro_ocr' ? 'micro_ocr crop' : 'full frame', outcome: 'success', clientIp: getClientIpSafe(req)});
+
+      const ai = getGeminiClient();
+      if (!ai) {
+        res.status(503).json({
+          error: 'Visual geolocation requires GEMINI_API_KEY configured on the server.',
+        });
+        return;
+      }
+
+      try {
+        const mode: 'full' | 'micro_ocr' = req.body?.mode === 'micro_ocr' ? 'micro_ocr' : 'full';
+        const rawImageBase64 =
+          typeof req.body?.imageBase64 === 'string' ? req.body.imageBase64 : '';
+        const rawImageMime = typeof req.body?.mimeType === 'string' ? req.body.mimeType : 'image/jpeg';
+        const rawCropBase64 =
+          typeof req.body?.cropBase64 === 'string' ? req.body.cropBase64 : '';
+        const rawCropMime =
+          typeof req.body?.cropMimeType === 'string' ? req.body.cropMimeType : 'image/png';
+        const userNotes =
+          typeof req.body?.userNotes === 'string' ? req.body.userNotes.trim().slice(0, 600) : '';
+
+        const imageData = rawImageBase64.replace(/^data:[^;]+;base64,/, '');
+        const cropData = rawCropBase64 ? rawCropBase64.replace(/^data:[^;]+;base64,/, '') : '';
+        const primaryMime = normalizeMimeType('frame.jpg', rawImageMime);
+        const cropMime = normalizeMimeType('crop.png', rawCropMime);
+
+        const allowedImgMimes = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+        if (!imageData && !cropData) {
+          res.status(400).json({error: 'Provide a frame image or ROI crop to analyze.'});
+          return;
+        }
+        if (imageData && !allowedImgMimes.has(primaryMime)) {
+          res.status(400).json({error: 'Unsupported image MIME type for visual geolocation.'});
+          return;
+        }
+        if (cropData && !allowedImgMimes.has(cropMime)) {
+          res.status(400).json({error: 'Unsupported ROI crop MIME type.'});
+          return;
+        }
+
+        const warnings: string[] = [];
+
+        // Step 1: Extract structured visual signature & micro-detail OCR via Gemini Interactions API
+        const contentItems: Array<Record<string, unknown>> = [];
+        if (imageData) {
+          contentItems.push({type: 'image', data: imageData, mime_type: primaryMime});
+        }
+        if (cropData) {
+          contentItems.push({type: 'image', data: cropData, mime_type: cropMime});
+        }
+
+        const sigPrompt =
+          mode === 'micro_ocr'
+            ? `You are an expert forensic visual geolocation OCR analyst. Inspect this zoomed/cropped region-of-interest closely (if two images are attached, the first is the full context frame and the second is the zoomed ROI crop).
+Extract every visible micro-detail strictly based on what is actually visible (never fabricate text):
+- objectType: what the cropped object/sign/label/seat/plate/structure is
+- primaryColors / secondaryColors: exact distinct color pairs (e.g. "maroon", "bright yellow")
+- architectureAndMaterials: surface material, rivet/fastener pattern, railing/seat/brick style, typography style
+- terrainAndSky: surroundings if visible
+- lightingAndTimeHint: lighting angle, shadows, indoor/outdoor, day/dusk/night
+- microTextAndNumbers: ALL legible or partially legible micro-text, seat/section numbers (e.g. "3-10"), road shields, serial labels, banners, logos
+- visibleHandlesOrWatermarks: social media handles, @usernames, watermarks, broadcast bugs
+- candidateRegionHint: region/country clue ONLY if genuinely visible (language, outlet style, driving side, script)
+- ocrTranscript: verbatim reading of text seen in the crop
+- searchQueries: 2 to 4 descriptive web search queries combining the structure type, color pair, text/numbers, and visual hallmarks to locate the exact public venue or landmark.
+${userNotes ? `Analyst notes: ${userNotes}` : ''}`
+            : `You are an expert forensic visual geolocation analyst for public landmarks and venues. Carefully inspect this image frame (and zoomed ROI crop if a second image is provided).
+Extract ONLY genuinely visible features—never guess or invent details:
+- objectType: main structure/venue/feature type (e.g. "cable car gondola", "suspension bridge", "stadium seating bowl", "street intersection", "cafe storefront")
+- primaryColors / secondaryColors: exact notable color pairs on structures, vehicles, roofs, seats, or signage
+- architectureAndMaterials: distinctive structural shapes, glass/steel/brick/wood style, balconies, awnings, windows, railings, poles
+- terrainAndSky: hills, coast, trees, vegetation type, skyline density, cloud/weather conditions
+- lightingAndTimeHint: indoor vs outdoor, approximate sun angle/shadow length, day/golden hour/night
+- microTextAndNumbers: any visible signage, seat/unit numbers, street names, logos, transit numbers, banners
+- visibleHandlesOrWatermarks: any @usernames, TikTok/Instagram watermarks, brand credits
+- candidateRegionHint: plausible country/city/region hint ONLY if strongly supported by visible clues (language, architecture, vehicle plate format, climate, driving side)
+- ocrTranscript: concise transcript of notable readable text
+- searchQueries: 2 to 4 highly descriptive Google Search queries combining objectType + exact color pairs + structural details + micro-text (NO vague queries).
+${userNotes ? `Analyst notes: ${userNotes}` : ''}`;
+
+        contentItems.push({type: 'text', text: sigPrompt});
+
+        const signatureSchema = {
+          type: 'object',
+          properties: {
+            objectType: {type: 'string'},
+            primaryColors: {type: 'array', items: {type: 'string'}},
+            secondaryColors: {type: 'array', items: {type: 'string'}},
+            architectureAndMaterials: {type: 'array', items: {type: 'string'}},
+            terrainAndSky: {type: 'string'},
+            lightingAndTimeHint: {type: 'string'},
+            microTextAndNumbers: {type: 'array', items: {type: 'string'}},
+            visibleHandlesOrWatermarks: {type: 'array', items: {type: 'string'}},
+            candidateRegionHint: {type: 'string'},
+            ocrTranscript: {type: 'string'},
+            searchQueries: {type: 'array', items: {type: 'string'}},
+          },
+          required: [
+            'objectType',
+            'primaryColors',
+            'secondaryColors',
+            'architectureAndMaterials',
+            'terrainAndSky',
+            'lightingAndTimeHint',
+            'microTextAndNumbers',
+            'visibleHandlesOrWatermarks',
+            'searchQueries',
+          ],
+        };
+
+        const sigInteraction = await ai.interactions.create({
+          model: 'gemini-helium',
+          input: [{role: 'user', content: contentItems}] as any,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: signatureSchema,
+          } as any,
+          store: false,
+        });
+
+        let signature: VisualGeoFeatureSignature = {
+          objectType: 'Unknown scene',
+          primaryColors: [],
+          secondaryColors: [],
+          architectureAndMaterials: [],
+          terrainAndSky: '',
+          lightingAndTimeHint: '',
+          microTextAndNumbers: [],
+          visibleHandlesOrWatermarks: [],
+          searchQueries: [],
+        };
+
+        try {
+          const rawSig = JSON.parse(sigInteraction.output_text || '{}') as Partial<VisualGeoFeatureSignature>;
+          signature = {
+            objectType: typeof rawSig.objectType === 'string' && rawSig.objectType.trim() ? rawSig.objectType.trim() : 'Unclassified scene',
+            primaryColors: Array.isArray(rawSig.primaryColors) ? rawSig.primaryColors.filter((s): s is string => typeof s === 'string').slice(0, 8) : [],
+            secondaryColors: Array.isArray(rawSig.secondaryColors) ? rawSig.secondaryColors.filter((s): s is string => typeof s === 'string').slice(0, 8) : [],
+            architectureAndMaterials: Array.isArray(rawSig.architectureAndMaterials) ? rawSig.architectureAndMaterials.filter((s): s is string => typeof s === 'string').slice(0, 12) : [],
+            terrainAndSky: typeof rawSig.terrainAndSky === 'string' ? rawSig.terrainAndSky.trim() : '',
+            lightingAndTimeHint: typeof rawSig.lightingAndTimeHint === 'string' ? rawSig.lightingAndTimeHint.trim() : '',
+            microTextAndNumbers: Array.isArray(rawSig.microTextAndNumbers) ? rawSig.microTextAndNumbers.filter((s): s is string => typeof s === 'string').slice(0, 20) : [],
+            visibleHandlesOrWatermarks: Array.isArray(rawSig.visibleHandlesOrWatermarks) ? rawSig.visibleHandlesOrWatermarks.filter((s): s is string => typeof s === 'string').slice(0, 10) : [],
+            candidateRegionHint: typeof rawSig.candidateRegionHint === 'string' && rawSig.candidateRegionHint.trim() ? rawSig.candidateRegionHint.trim() : undefined,
+            ocrTranscript: typeof rawSig.ocrTranscript === 'string' && rawSig.ocrTranscript.trim() ? rawSig.ocrTranscript.trim() : undefined,
+            searchQueries: Array.isArray(rawSig.searchQueries) ? rawSig.searchQueries.filter((s): s is string => typeof s === 'string' && s.trim().length > 2).slice(0, 5) : [],
+          };
+        } catch {
+          warnings.push('Structured feature JSON parse fell back to partial signature.');
+        }
+
+        // Step 2: Grounded Google Search using the extracted descriptive signature
+        const citations: VisualGeoCitation[] = [];
+        const seenCitationUrls = new Set<string>();
+        const rawCandidates: Array<{
+          name?: string;
+          cityOrRegion?: string;
+          country?: string;
+          confidence?: string;
+          reasoning?: string;
+          matchingClues?: string[];
+          referenceUrl?: string;
+        }> = [];
+        let groundingSummary: string | undefined;
+
+        const shouldRunWebSearch =
+          signature.searchQueries.length > 0 ||
+          signature.microTextAndNumbers.length > 0 ||
+          Boolean(userNotes);
+
+        if (shouldRunWebSearch) {
+          try {
+            const searchPrompt = `Use Google Search to identify the most likely real-world public venue, landmark, attraction, or structure matching this visual forensic signature.
+Do NOT guess private residences or private individuals. Only return verifiable public landmarks, transit systems, attractions, venues, stadiums, businesses, or streets.
+
+Visual Signature:
+- Structure / Object: ${signature.objectType}
+- Primary Colors: ${signature.primaryColors.join(', ') || 'not specified'}
+- Secondary Colors: ${signature.secondaryColors.join(', ') || 'not specified'}
+- Architecture / Materials: ${signature.architectureAndMaterials.join(', ') || 'not specified'}
+- Terrain / Sky: ${signature.terrainAndSky || 'not specified'}
+- Micro-Text / Numbers: ${signature.microTextAndNumbers.join(' | ') || 'none'}
+- Region Hint: ${signature.candidateRegionHint || 'unspecified'}
+- Analyst Notes: ${userNotes || 'none'}
+- Suggested Descriptive Queries: ${signature.searchQueries.join(' ; ')}
+
+Respond ONLY with a valid JSON object (no markdown fences) matching:
+{
+  "summary": "1-2 sentence forensic synthesis explaining the strongest match or uncertainty",
+  "candidates": [
+    {
+      "name": "Exact public venue/landmark name",
+      "cityOrRegion": "City / Region",
+      "country": "Country",
+      "confidence": "high" | "medium" | "low",
+      "reasoning": "Why the visual features and colors match",
+      "matchingClues": ["clue 1", "clue 2"],
+      "referenceUrl": "https://..."
+    }
+  ]
+}
+Include up to 4 strongest verifiable candidates.`;
+
+            const groundInteraction = await ai.interactions.create({
+              model: 'gemini-helium',
+              input: searchPrompt,
+              tools: [{type: 'google_search'}],
+              store: false,
+            });
+
+            // Extract real url_citation annotations from model_output steps
+            for (const step of (groundInteraction.steps ?? []) as any[]) {
+              if (step?.type === 'model_output') {
+                for (const block of step.content ?? []) {
+                  if (block?.type === 'text') {
+                    for (const ann of block.annotations ?? []) {
+                      if (
+                        ann?.type === 'url_citation' &&
+                        typeof ann.url === 'string' &&
+                        /^https?:\/\//i.test(ann.url) &&
+                        !seenCitationUrls.has(ann.url)
+                      ) {
+                        seenCitationUrls.add(ann.url);
+                        let host = 'Web Source';
+                        try {
+                          host = new URL(ann.url).hostname.replace(/^www\./, '');
+                        } catch {
+                          // ignore
+                        }
+                        citations.push({
+                          title: typeof ann.title === 'string' && ann.title.trim() ? ann.title.trim() : host,
+                          url: ann.url,
+                          source: host,
+                        });
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
+            const rawText = (groundInteraction.output_text || '').trim();
+            const firstBrace = rawText.indexOf('{');
+            const lastBrace = rawText.lastIndexOf('}');
+            if (firstBrace >= 0 && lastBrace > firstBrace) {
+              const parsed = JSON.parse(rawText.slice(firstBrace, lastBrace + 1)) as {
+                summary?: string;
+                candidates?: typeof rawCandidates;
+              };
+              if (typeof parsed.summary === 'string' && parsed.summary.trim()) {
+                groundingSummary = parsed.summary.trim();
+              }
+              if (Array.isArray(parsed.candidates)) {
+                rawCandidates.push(...parsed.candidates.slice(0, 5));
+              }
+            } else if (rawText) {
+              groundingSummary = rawText.slice(0, 600);
+            }
+          } catch (searchErr) {
+            warnings.push(
+              `Grounded web search was skipped: ${
+                searchErr instanceof Error ? searchErr.message : 'search tool unavailable'
+              }`
+            );
+          }
+        }
+
+        // Step 3: Geocode candidate venues via OpenStreetMap Nominatim for instant Satellite verification
+        const candidates: VisualGeoCandidate[] = [];
+        for (const [idx, cand] of rawCandidates.entries()) {
+          const name = typeof cand.name === 'string' ? cand.name.trim() : '';
+          if (!name) continue;
+          const cityOrRegion = typeof cand.cityOrRegion === 'string' ? cand.cityOrRegion.trim() : undefined;
+          const country = typeof cand.country === 'string' ? cand.country.trim() : undefined;
+          const conf =
+            cand.confidence === 'high' || cand.confidence === 'medium' || cand.confidence === 'low'
+              ? cand.confidence
+              : 'low';
+          const query = [name, cityOrRegion, country].filter(Boolean).join(', ');
+          let lat: number | undefined;
+          let lng: number | undefined;
+          let resolvedAddress: string | undefined;
+
+          try {
+            const geo =
+              (await geocodePlaceName(query)) ||
+              (cityOrRegion || country
+                ? await geocodePlaceName([cityOrRegion, country].filter(Boolean).join(', '))
+                : null);
+            if (geo) {
+              lat = geo.latitude;
+              lng = geo.longitude;
+              resolvedAddress = geo.resolvedAddress;
+            }
+          } catch {
+            // Leave coordinates undefined if Nominatim cannot resolve
+          }
+
+          const safeRef =
+            typeof cand.referenceUrl === 'string' && /^https?:\/\//i.test(cand.referenceUrl)
+              ? cand.referenceUrl
+              : undefined;
+
+          candidates.push({
+            id: `vgeo-${Date.now()}-${idx}`,
+            name,
+            cityOrRegion,
+            country,
+            confidence: conf,
+            reasoning: typeof cand.reasoning === 'string' ? cand.reasoning.trim() : '',
+            matchingClues: Array.isArray(cand.matchingClues)
+              ? cand.matchingClues.filter((c): c is string => typeof c === 'string').slice(0, 6)
+              : [],
+            referenceUrl: safeRef,
+            lat,
+            lng,
+            resolvedAddress,
+          });
+        }
+
+        const result: VisualGeoAnalysisResult = {
+          mode,
+          analyzedAt: new Date().toISOString(),
+          signature,
+          candidates,
+          citations: citations.slice(0, 12),
+          queriesExecuted: signature.searchQueries,
+          groundingSummary,
+          warnings,
+        };
+
+        const sealed = sealPayloadAes256(result, session.transportKey);
+        res.json({sealed});
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Visual geolocation analysis failed.';
+        const status = /quota|429/i.test(message) ? 429 : 502;
+        res.status(status).json({error: message});
       }
     }
   );
@@ -8121,6 +8606,19 @@ async function startServer() {
     async (req: Request, res: Response) => {
       const session = requireBurnerAuth(req, res);
       if (!session) return;
+      if (!enforceAiCostQuota(session.handleNormalized, res).allowed) {
+        recordAuditEvent({actor: session.handleDisplay, role: session.role, action: 'osint.investigate', outcome: 'rate_limited', clientIp: getClientIpSafe(req)});
+        return;
+      }
+      incrementUsageCounter(session.handleNormalized, 'investigations');
+      recordAuditEvent({
+        actor: session.handleDisplay,
+        role: session.role,
+        action: 'osint.investigate',
+        targetSummary: typeof req.body?.target === 'string' ? req.body.target.slice(0, 80) : '',
+        outcome: 'success',
+        clientIp: getClientIpSafe(req),
+      });
 
       try {
         const rawTarget = typeof req.body?.target === 'string' ? req.body.target.trim() : '';
@@ -8243,10 +8741,17 @@ async function startServer() {
   app.use(express.json({limit: '100kb'}));
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ok: true, service: 'findme-osint', encryption: 'AES-256-GCM'});
+    res.json({
+      ok: true,
+      service: 'findme-osint',
+      encryption: 'AES-256-GCM',
+      persistence: process.env.FIRESTORE_ENABLED === 'true' ? 'cloud_firestore' : 'ephemeral_memory',
+      auditChainActive: true,
+    });
   });
 
   app.post('/api/auth/burner/register', (req: Request, res: Response) => {
+    if (!enforceAuthRateLimit(req, res)) return;
     const rawHandle = typeof req.body?.handle === 'string' ? req.body.handle.trim() : '';
     const passphrase = typeof req.body?.passphrase === 'string' ? req.body.passphrase : '';
 
@@ -8271,20 +8776,32 @@ async function startServer() {
 
     const saltHex = crypto.randomBytes(16).toString('hex');
     const passwordHashHex = crypto.scryptSync(passphrase, saltHex, 64).toString('hex');
+    // First operator account in workspace becomes admin; subsequent accounts start as analyst
+    const assignedRole: WorkspaceRole = burnerAccounts.size === 0 ? 'admin' : 'analyst';
     const account: BurnerAccountRecord = {
       handleNormalized,
       handleDisplay: rawHandle,
       saltHex,
       passwordHashHex,
+      role: assignedRole,
       createdAt: Date.now(),
     };
     burnerAccounts.set(handleNormalized, account);
 
     const session = createBurnerSession(account);
+    recordAuditEvent({
+      actor: rawHandle,
+      role: assignedRole,
+      action: 'auth.register',
+      targetSummary: `role=${assignedRole}`,
+      outcome: 'success',
+      clientIp: getClientIpSafe(req),
+    });
     res.status(201).json({...session, alg: 'AES-256-GCM'});
   });
 
   app.post('/api/auth/burner/login', (req: Request, res: Response) => {
+    if (!enforceAuthRateLimit(req, res)) return;
     const rawHandle = typeof req.body?.handle === 'string' ? req.body.handle.trim() : '';
     const passphrase = typeof req.body?.passphrase === 'string' ? req.body.passphrase : '';
     if (!rawHandle || !passphrase) {
@@ -8295,6 +8812,7 @@ async function startServer() {
     const handleNormalized = rawHandle.toLowerCase();
     const account = burnerAccounts.get(handleNormalized);
     if (!account) {
+      recordAuditEvent({actor: rawHandle || 'unknown', role: 'viewer', action: 'auth.login', outcome: 'denied', clientIp: getClientIpSafe(req)});
       res.status(401).json({error: 'Invalid burner name or passphrase.'});
       return;
     }
@@ -8302,11 +8820,13 @@ async function startServer() {
     const derived = crypto.scryptSync(passphrase, account.saltHex, 64);
     const stored = Buffer.from(account.passwordHashHex, 'hex');
     if (derived.length !== stored.length || !crypto.timingSafeEqual(derived, stored)) {
+      recordAuditEvent({actor: account.handleDisplay, role: account.role, action: 'auth.login', outcome: 'denied', clientIp: getClientIpSafe(req)});
       res.status(401).json({error: 'Invalid burner name or passphrase.'});
       return;
     }
 
     const session = createBurnerSession(account);
+    recordAuditEvent({actor: account.handleDisplay, role: account.role, action: 'auth.login', outcome: 'success', clientIp: getClientIpSafe(req)});
     res.json({...session, alg: 'AES-256-GCM'});
   });
 
@@ -8321,7 +8841,226 @@ async function startServer() {
       }
     }
     burnerAccounts.delete(session.handleNormalized);
+    recordAuditEvent({actor: session.handleDisplay, role: session.role, action: 'auth.terminate', outcome: 'success', clientIp: getClientIpSafe(req)});
     res.json({terminated: true});
+  });
+
+  // Unified Google Sign-In SSO -> AES-256-GCM backend session exchange (verifyIdToken only, no IAM required)
+  const getFirebaseAdminProjectId = (): string | null => {
+    try {
+      const cfgPath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'firebase-applet-config.json');
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {projectId?: string};
+      const pid = parsed.projectId?.trim();
+      if (!pid || pid === 'remixed-project-id') return null;
+      return pid;
+    } catch {
+      return null;
+    }
+  };
+
+  app.post('/api/auth/google', async (req: Request, res: Response) => {
+    if (!enforceAuthRateLimit(req, res)) return;
+    const idToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
+    if (!idToken || idToken.length > 8192) {
+      res.status(400).json({error: 'Valid Firebase ID token is required.'});
+      return;
+    }
+
+    const projectId = getFirebaseAdminProjectId();
+    if (!projectId) {
+      res.status(503).json({error: 'Google SSO verification is not configured on this server.'});
+      return;
+    }
+
+    try {
+      const adminApp = getApps().length ? getApp() : initializeAdminApp({projectId});
+      const decoded = await getAdminAuth(adminApp).verifyIdToken(idToken);
+      if (!decoded.email || decoded.email_verified !== true) {
+        recordAuditEvent({
+          actor: decoded.uid || 'google-unverified',
+          role: 'viewer',
+          action: 'auth.google_sso',
+          targetSummary: 'unverified email rejected',
+          outcome: 'denied',
+          clientIp: getClientIpSafe(req),
+        });
+        res.status(403).json({error: 'Verified Google email address is required.'});
+        return;
+      }
+
+      const emailLower = decoded.email.toLowerCase();
+      const rawPrefix = (emailLower.split('@')[0] || 'operator').replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 18);
+      const shortUid = decoded.uid.replace(/[^a-zA-Z0-9]/g, '').slice(0, 6).toLowerCase();
+      const handleDisplay = `${rawPrefix}-${shortUid}`.slice(0, 32);
+      const handleNormalized = handleDisplay.toLowerCase();
+
+      let account = burnerAccounts.get(handleNormalized);
+      if (!account) {
+        const isBootstrappedAdmin = emailLower === 'd.4.v.i.n.s.c.i@gmail.com' || burnerAccounts.size === 0;
+        const saltHex = crypto.randomBytes(16).toString('hex');
+        const passwordHashHex = crypto.scryptSync(crypto.randomBytes(32).toString('hex'), saltHex, 64).toString('hex');
+        account = {
+          handleNormalized,
+          handleDisplay,
+          saltHex,
+          passwordHashHex,
+          role: isBootstrappedAdmin ? 'admin' : 'analyst',
+          createdAt: Date.now(),
+        };
+        burnerAccounts.set(handleNormalized, account);
+      }
+
+      const session = createBurnerSession(account);
+      recordAuditEvent({
+        actor: account.handleDisplay,
+        role: account.role,
+        action: 'auth.google_sso',
+        targetSummary: `uid=${decoded.uid.slice(0, 12)} role=${account.role}`,
+        outcome: 'success',
+        clientIp: getClientIpSafe(req),
+      });
+      res.json({
+        ...session,
+        alg: 'AES-256-GCM',
+        authMethod: 'google_sso',
+        email: decoded.email,
+        displayName: decoded.name || handleDisplay,
+      });
+    } catch {
+      recordAuditEvent({
+        actor: 'google-invalid',
+        role: 'viewer',
+        action: 'auth.google_sso',
+        targetSummary: 'token verification failed',
+        outcome: 'denied',
+        clientIp: getClientIpSafe(req),
+      });
+      res.status(401).json({error: 'Invalid or expired Google sign-in token.'});
+    }
+  });
+
+  // Compliance, Audit Chain, Usage Quotas & Workspace RBAC Endpoints
+  app.get('/api/compliance/audit-logs', (req: Request, res: Response) => {
+    const session = requireBurnerAuth(req, res);
+    if (!session) return;
+    const limitParam = typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : 200;
+    const data = getAuditLogsForActor({
+      actor: session.handleDisplay,
+      role: session.role,
+      limit: Number.isFinite(limitParam) ? limitParam : 200,
+    });
+    const sealed = sealPayloadAes256(data, session.transportKey);
+    res.json({sealed});
+  });
+
+  app.get('/api/compliance/audit-logs/export', (req: Request, res: Response) => {
+    const session = requireBurnerAuth(req, res);
+    if (!session) return;
+    const data = getAuditLogsForActor({actor: session.handleDisplay, role: session.role, limit: 500});
+    const bundle = {
+      schema: 'findme-audit-chain-v1',
+      exportedAt: new Date().toISOString(),
+      exportedBy: session.handleDisplay,
+      scope: session.role === 'admin' ? 'workspace' : 'account',
+      chainStatus: data.chainStatus,
+      entries: data.entries,
+    };
+    const digest = crypto.createHash('sha256').update(JSON.stringify(bundle)).digest('hex');
+    recordAuditEvent({actor: session.handleDisplay, role: session.role, action: 'compliance.audit_export', targetSummary: `${data.entries.length} entries`, outcome: 'success', clientIp: getClientIpSafe(req)});
+    const sealed = sealPayloadAes256({...bundle, bundleSha256: digest}, session.transportKey);
+    res.json({sealed});
+  });
+
+  app.get('/api/compliance/usage', (req: Request, res: Response) => {
+    const session = requireBurnerAuth(req, res);
+    if (!session) return;
+    const summary = getUsageSummaryForActor(session.handleNormalized, session.role);
+    const sealed = sealPayloadAes256(summary, session.transportKey);
+    res.json({sealed});
+  });
+
+  app.post('/api/compliance/accept-policy', (req: Request, res: Response) => {
+    const session = requireBurnerAuth(req, res);
+    if (!session) return;
+    const account = burnerAccounts.get(session.handleNormalized);
+    const acceptedAt = new Date().toISOString();
+    if (account) {
+      account.policyAcceptedAt = acceptedAt;
+    }
+    recordAuditEvent({
+      actor: session.handleDisplay,
+      role: session.role,
+      action: 'compliance.aup_accepted',
+      targetSummary: 'Acceptable Use Policy v1.0',
+      outcome: 'success',
+      clientIp: getClientIpSafe(req),
+    });
+    const sealed = sealPayloadAes256({acceptedAt, version: 'v1.0'}, session.transportKey);
+    res.json({sealed});
+  });
+
+  app.get('/api/workspace/members', (req: Request, res: Response) => {
+    const session = requireBurnerAuth(req, res);
+    if (!session) return;
+    if (session.role !== 'admin') {
+      recordAuditEvent({actor: session.handleDisplay, role: session.role, action: 'workspace.members_list', outcome: 'denied', clientIp: getClientIpSafe(req)});
+      res.status(403).json({error: 'Admin role required to view workspace members.'});
+      return;
+    }
+    const activeCounts = new Map<string, number>();
+    for (const s of burnerSessions.values()) {
+      activeCounts.set(s.handleNormalized, (activeCounts.get(s.handleNormalized) ?? 0) + 1);
+    }
+    const members: WorkspaceMemberSummary[] = Array.from(burnerAccounts.values()).map((acc) => ({
+      handle: acc.handleDisplay,
+      role: acc.role,
+      createdAt: new Date(acc.createdAt).toISOString(),
+      policyAcceptedAt: acc.policyAcceptedAt,
+      activeSessions: activeCounts.get(acc.handleNormalized) ?? 0,
+    }));
+    const sealed = sealPayloadAes256({members}, session.transportKey);
+    res.json({sealed});
+  });
+
+  app.post('/api/workspace/members/role', (req: Request, res: Response) => {
+    const session = requireBurnerAuth(req, res);
+    if (!session) return;
+    if (session.role !== 'admin') {
+      recordAuditEvent({actor: session.handleDisplay, role: session.role, action: 'workspace.role_update', outcome: 'denied', clientIp: getClientIpSafe(req)});
+      res.status(403).json({error: 'Admin role required to modify member roles.'});
+      return;
+    }
+    const targetHandle = typeof req.body?.handle === 'string' ? req.body.handle.trim().toLowerCase() : '';
+    const nextRole = req.body?.role;
+    if (!targetHandle || (nextRole !== 'admin' && nextRole !== 'analyst' && nextRole !== 'viewer')) {
+      res.status(400).json({error: 'Valid handle and role (admin, analyst, viewer) required.'});
+      return;
+    }
+    const targetAcc = burnerAccounts.get(targetHandle);
+    if (!targetAcc) {
+      res.status(404).json({error: 'Workspace member not found.'});
+      return;
+    }
+    if (targetHandle === session.handleNormalized && nextRole !== 'admin') {
+      res.status(400).json({error: 'Admins cannot demote themselves while holding the active session.'});
+      return;
+    }
+    targetAcc.role = nextRole;
+    for (const s of burnerSessions.values()) {
+      if (s.handleNormalized === targetHandle) {
+        s.role = nextRole;
+      }
+    }
+    recordAuditEvent({
+      actor: session.handleDisplay,
+      role: session.role,
+      action: 'workspace.role_update',
+      targetSummary: `${targetAcc.handleDisplay} -> ${nextRole}`,
+      outcome: 'success',
+      clientIp: getClientIpSafe(req),
+    });
+    const sealed = sealPayloadAes256({handle: targetAcc.handleDisplay, role: targetAcc.role}, session.transportKey);
+    res.json({sealed});
   });
 
   app.post('/api/osint/trace-headers', async (req: Request, res: Response) => {
@@ -8500,6 +9239,9 @@ async function startServer() {
   app.post('/api/osint/face-search', async (req: Request, res: Response) => {
     const session = requireBurnerAuth(req, res);
     if (!session) return;
+    if (!enforceAiCostQuota(session.handleNormalized, res).allowed) return;
+    incrementUsageCounter(session.handleNormalized, 'faceSearches');
+    recordAuditEvent({actor: session.handleDisplay, role: session.role, action: 'face.search', targetSummary: typeof req.body?.query === 'string' ? req.body.query.slice(0, 60) : '', outcome: 'success', clientIp: getClientIpSafe(req)});
 
     try {
       const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
@@ -8894,6 +9636,8 @@ async function startServer() {
   app.post('/api/geo/ip-lookup', async (req: Request, res: Response) => {
     const session = requireBurnerAuth(req, res);
     if (!session) return;
+    incrementUsageCounter(session.handleNormalized, 'ipLookups');
+    recordAuditEvent({actor: session.handleDisplay, role: session.role, action: 'geo.ip_lookup', targetSummary: typeof req.body?.query === 'string' ? req.body.query.slice(0, 80) : '', outcome: 'success', clientIp: getClientIpSafe(req)});
 
     try {
       const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
